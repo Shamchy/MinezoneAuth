@@ -25,7 +25,7 @@ public final class AuthEvents {
             return;
         }
         AuthManager.get().onJoin(sp);
-        ClientUpdates.sendManifest(sp);
+        ServerUpdates.sendManifest(sp);
         Regions.get().onLogin(sp);
     }
 
@@ -77,7 +77,7 @@ public final class AuthEvents {
     public static void onServerStarted(ServerStartedEvent e) {
         MinecraftServer server = e.getServer();
         server.getGameRules().getRule(GameRules.RULE_LOGADMINCOMMANDS).set(false, server);
-        ClientUpdates.reload();
+        ServerUpdates.reload();
         MigrationGate.load();
         Regions.get();
         BlueMapRegions.init();

@@ -22,9 +22,11 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * Клиентская часть автообновления: сверяет файлы в mods/ с манифестом сервера,
- * скачивает недостающее через игровое соединение в mods/.updates/ и готовит
- * update-mods.bat, который после выхода из игры заменяет файлы и запускает игру заново.
+ * АВТООБНОВЛЕНИЕ КЛИЕНТА — КЛИЕНТСКАЯ ЧАСТЬ.
+ * Сверяет файлы в mods/ с манифестом сервера, скачивает недостающее через
+ * игровое соединение в mods/.updates/ и готовит update-mods.bat, который
+ * после выхода из игры заменяет файлы и запускает игру заново.
+ * Парная серверная часть — {@code com.minezone.auth.ServerUpdates}.
  */
 public final class ClientUpdates {
     private static List<AuthPayloads.FileEntry> manifest = List.of();

@@ -21,12 +21,14 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Автообновление клиентских файлов: сервер раздаёт файлы из
- * config/minezoneauth/client-updates/ игрокам прямо через игровое соединение.
+ * АВТООБНОВЛЕНИЕ КЛИЕНТА — СЕРВЕРНАЯ ЧАСТЬ.
+ * Сканирует config/minezoneauth/client-updates/ и раздаёт файлы игрокам
+ * прямо через игровое соединение (манифест + чанки по 64 КБ).
+ * Парная клиентская часть — {@code com.minezone.auth.client.ClientUpdates}.
  * Описания файлов (название мода и зачем он нужен) берутся из
  * config/minezoneauth/updates-info.json: { "file.jar": { "title": "...", "desc": "..." } }
  */
-public final class ClientUpdates {
+public final class ServerUpdates {
     private static final Path DIR = FMLPaths.CONFIGDIR.get().resolve("minezoneauth").resolve("client-updates");
     private static final int CHUNK = 64 * 1024;
     private static final long CACHE_LIMIT = 16L * 1024L * 1024L;
@@ -39,7 +41,7 @@ public final class ClientUpdates {
     private record Info(String title, String desc) {
     }
 
-    private ClientUpdates() {
+    private ServerUpdates() {
     }
 
     /** Пересканировать папку с файлами (вызывается при старте сервера). */
@@ -54,7 +56,7 @@ public final class ClientUpdates {
                 files = stream.filter(Files::isRegularFile).toList();
             }
         } catch (IOException e) {
-            MinezoneAuth.LOGGER.error("ClientUpdates: не удалось открыть {}", DIR, e);
+            MinezoneAuth.LOGGER.error("ServerUpdates: не удалось открыть {}", DIR, e);
         }
         // Оставляем только самую свежую версию одинаковых модов: старые jar'ы у игроков
         // удаляются скриптом, и если бы мы раздавали и старую версию — клиент качал бы её вечно.
@@ -76,9 +78,9 @@ public final class ClientUpdates {
                 if (data.length <= CACHE_LIMIT) {
                     cache.put(name, data);
                 }
-                MinezoneAuth.LOGGER.info("ClientUpdates: файл {} ({} байт)", name, data.length);
+                MinezoneAuth.LOGGER.info("ServerUpdates: файл {} ({} байт)", name, data.length);
             } catch (Exception e) {
-                MinezoneAuth.LOGGER.error("ClientUpdates: не удалось прочитать {}", name, e);
+                MinezoneAuth.LOGGER.error("ServerUpdates: не удалось прочитать {}", name, e);
             }
         }
     }
@@ -146,7 +148,7 @@ public final class ClientUpdates {
                 infoMap.put(e.getKey(), new Info(title, desc));
             }
         } catch (Exception ex) {
-            MinezoneAuth.LOGGER.error("ClientUpdates: ошибка чтения updates-info.json", ex);
+            MinezoneAuth.LOGGER.error("ServerUpdates: ошибка чтения updates-info.json", ex);
         }
     }
 
@@ -176,7 +178,7 @@ public final class ClientUpdates {
             try {
                 data = Files.readAllBytes(DIR.resolve(name));
             } catch (IOException e) {
-                MinezoneAuth.LOGGER.error("ClientUpdates: ошибка чтения {}", name, e);
+                MinezoneAuth.LOGGER.error("ServerUpdates: ошибка чтения {}", name, e);
                 PacketDistributor.sendToPlayer(p, new AuthPayloads.FileDone(name, false, "Ошибка чтения файла на сервере"));
                 return;
             }

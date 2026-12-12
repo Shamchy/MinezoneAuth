@@ -26,7 +26,7 @@ public final class ServerPacketHandler {
     public static void handleFileRequest(AuthPayloads.FileRequest payload, IPayloadContext context) {
         context.enqueueWork(() -> {
             if (context.player() instanceof ServerPlayer sp) {
-                ClientUpdates.handleRequest(sp, payload.name());
+                ServerUpdates.handleRequest(sp, payload.name());
             }
         });
     }
@@ -34,7 +34,7 @@ public final class ServerPacketHandler {
     public static void handleInfoRequest(AuthPayloads.InfoRequest payload, IPayloadContext context) {
         context.enqueueWork(() -> {
             if (context.player() instanceof ServerPlayer sp) {
-                ClientUpdates.sendInfo(sp);
+                ServerUpdates.sendInfo(sp);
             }
         });
     }

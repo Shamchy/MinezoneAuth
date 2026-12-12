@@ -1,25 +1,72 @@
+# Minezone Auth
 
-Installation information
-=======
+Мод авторизации и автообновления для сервера Minezone (NeoForge 1.21.1).
 
-This template repository can be directly cloned to get you started with a new
-mod. Simply create a new repository cloned from this one, by following the
-instructions provided by [GitHub](https://docs.github.com/en/repositories/creating-and-managing-repositories/creating-a-repository-from-a-template).
+## Две главные функции
 
-Once you have your clone, simply open the repository in the IDE of your choice. The usual recommendation for an IDE is either IntelliJ IDEA or Eclipse.
+| Функция | Серверная часть | Клиентская часть |
+|---|---|---|
+| **Пароли и 2FA** | `AuthManager`, `CryptoUtil`, `AuthCommands` | `AuthScreen`, `QrUtil` |
+| **Автообновление клиента** | `ServerUpdates` | `client/ClientUpdates`, `UpdateScreen` |
 
-If at any point you are missing libraries in your IDE, or you've run into problems you can
-run `gradlew --refresh-dependencies` to refresh the local cache. `gradlew clean` to reset everything 
-{this does not affect your code} and then start the process again.
+Плюс бонусы: границы государств (`Regions`, `client/ClientRegions`), ворота переезда (`MigrationGate`, `MigrationScreen`), мирный режим мобов (`Pacify`).
 
-Mapping Names:
-============
-By default, the MDK is configured to use the official mapping names from Mojang for methods and fields 
-in the Minecraft codebase. These names are covered by a specific license. All modders should be aware of this
-license. For the latest license text, refer to the mapping file itself, or the reference copy here:
-https://github.com/NeoForged/NeoForm/blob/main/Mojang.md
+## Структура файлов
 
-Additional Resources: 
-==========
-Community Documentation: https://docs.neoforged.net/  
-NeoForged Discord: https://discord.neoforged.net/
+### Общие
+| Файл | Что делает |
+|---|---|
+| `MinezoneAuth` | Точка входа мода (MODID, логгер) |
+| `AuthPayloads` | ВСЕ сетевые пакеты (auth + update + regions) |
+| `AuthNetSetup` | Регистрация каналов пакетов |
+| `AuthEvents` | Серверные события: вход/выход/тик/чат, запуск загрузки систем |
+| `ServerPacketHandler` | Приём пакетов ОТ клиента на сервере |
+| `client/ClientPacketHandler` | Приём пакетов ОТ сервера на клиенте |
+
+### Пароли и 2FA
+| Файл | Сторона | Что делает |
+|---|---|---|
+| `AuthManager` | сервер | Аккаунты, пароли, 2FA, сессии (7 дней по IP), admins/owner |
+| `CryptoUtil` | сервер | PBKDF2-хэши паролей, TOTP-коды (RFC 6238), Base32 |
+| `AuthCommands` | сервер | Команды управления аккаунтами |
+| `client/AuthScreen` | клиент | Окно входа/регистрации/2FA |
+| `client/QrUtil` | клиент | Генерация QR-кода для 2FA (ZXing) |
+
+Файлы данных (в `config/minezoneauth/` на сервере): `accounts.json` (аккаунты), `admins.txt`, `owner.txt`, `pacify.json`.
+
+### Автообновление клиента
+| Файл | Сторона | Что делает |
+|---|---|---|
+| `ServerUpdates` | сервер | Сканирует `config/minezoneauth/client-updates/`, шлёт манифест и чанки файлов |
+| `client/ClientUpdates` | клиент | Сверяет `mods/` с манифестом, качает в `mods/.updates/`, готовит `update-mods.bat` + автоперезапуск |
+| `client/UpdateScreen` | клиент | Окно обязательного обновления (скачать/описания/отсчёт) |
+
+Описания файлов для окна обновления: `config/minezoneauth/updates-info.json`.
+
+### Прочее
+| Файл | Что делает |
+|---|---|
+| `MigrationGate` / `client/MigrationScreen` | Ворота «сервер переехал» (экран с новым адресом) |
+| `Regions`, `RegionsCommands`, `BlueMapRegions`, `JourneyMapRegions` | Государства и границы (сервер) |
+| `client/ClientRegions`, `client/RegionMapScreen`, `client/JmOverlays`, `client/JmRegionEditor` | Границы на клиенте и редактор карты |
+| `client/ClientEvents`, `client/ClientKeys` | Клиентские события и клавиши |
+| `Pacify` | Мирный режим мобов для владельца |
+| `OwnerPrivacy` | Приватность владельца (лог команд) |
+
+## Сборка
+
+```
+gradlew build
+```
+
+Готовые jar'ы — в `build/libs/`:
+- `minezoneauth-<версия>-all.jar` — полный (ZXing внутри), ставится и клиенту, и серверу
+- `minezoneauth-<версия>.jar` — тонкий (ZXing нужен отдельно)
+
+## Выпуск новой версии
+
+1. Поднять `mod_version` в `gradle.properties`
+2. `gradlew build`
+3. Залить jar'ы в GitHub Release (тег `v<версия>`)
+4. На серверах: `mods/` + `config/minezoneauth/client-updates/` (игрокам) + запись в `updates-info.json` → перезапуск
+
