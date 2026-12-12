@@ -38,3 +38,7 @@ run/
 **/src/generated/**/.cache/
 repo/
 !**/src/**/repo/
+
+# GitHub Actions (не пушим Ч сборка локально)
+.github/workflows/
+
