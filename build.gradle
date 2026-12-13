@@ -94,10 +94,14 @@ runs {
 // a dependency that will be present for runtime testing but that is
 // "optional", meaning it will not be pulled by dependents of this mod.
 configurations {
+    preloadToml
     runtimeClasspath.extendsFrom localRuntime
 }
 
 dependencies {
+    preloadToml 'com.electronwill.night-config:toml:3.8.3'
+    compileOnly 'com.electronwill.night-config:toml:3.8.3'
+    testImplementation 'com.electronwill.night-config:toml:3.8.3'
     // Specify the version of Minecraft to use.
     // Depending on the plugin applied there are several options. We will assume you applied the userdev plugin as shown above.
     // The group for userdev is net.neoforged, the module name is neoforge, and the version is the same as the neoforge version.
@@ -105,6 +109,9 @@ dependencies {
     // And its provides the option to then use net.minecraft as the group, and one of; client, server or joined as the module name, plus the game version as version.
     // For all intends and purposes: You can treat this dependency as if it is a normal library you would use.
     implementation "net.neoforged:neoforge:${neo_version}"
+    testImplementation 'junit:junit:4.13.2'
+    compileOnly 'net.java.dev.jna:jna-platform:5.14.0'
+    testImplementation 'net.java.dev.jna:jna-platform:5.14.0'
     implementation 'com.google.zxing:core:3.5.3'
     jarJar 'com.google.zxing:core:3.5.3'
 
@@ -189,3 +196,42 @@ idea {
         downloadJavadoc = true
     }
 }
+
+java.withSourcesJar()
+
+// The standalone pre-launch JVM has no NeoForge libraries on its classpath.
+tasks.named('processResources') {
+    from(configurations.preloadToml) {
+        into 'META-INF/minezone-preload'
+        rename { it.replaceFirst(/-3\.8\.3\.jar$/, '.bin') }
+    }
+}
+
+tasks.register('projectZip', Zip) {
+    archiveFileName = "minezoneauth-${version}-project.zip"
+    destinationDirectory = layout.buildDirectory.dir('distributions')
+    from(layout.projectDirectory) {
+        include 'src/**', 'gradle/**', 'gradlew', 'gradlew.bat', '*.gradle', 'gradle.properties',
+                'libs/*.jar', '*.md', 'TEMPLATE_LICENSE.txt', '.github/workflows/*.yml',
+                'tools/deploy/*.py', '.gitignore', '.gitattributes'
+    }
+}
+
+tasks.register('earlySmoke', JavaExec) {
+    dependsOn 'testClasses', 'jarJar', 'jar'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'EarlySmoke'
+    doFirst {
+        def current = tasks.named('jarJar').get().archiveFile.get().asFile.absolutePath
+        def fixture = tasks.named('jar').get().archiveFile.get().asFile.absolutePath
+        args fixture, current, fixture
+    }
+}
+check.dependsOn tasks.named('earlySmoke')
+
+tasks.register('restartProbe', JavaExec) {
+    dependsOn 'testClasses'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'RestartProbe'
+}
+check.dependsOn tasks.named('restartProbe')

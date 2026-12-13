@@ -116,3 +116,6 @@ description='''
 # stop your mod loading on the server for example.
 #[features.${mod_id}]
 #openGLVersion="[3.2,)"
+
+[[mixins]]
+config="minezoneauth.mixins.json"

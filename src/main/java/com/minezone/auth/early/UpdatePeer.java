@@ -1,0 +1,94 @@
+package com.minezone.auth.early;
+
+import javax.net.ssl.*;
+import java.io.*;
+import java.net.*;
+import java.nio.file.*;
+import java.security.*;
+import java.security.cert.*;
+import java.util.*;
+import java.util.function.LongConsumer;
+
+public record UpdatePeer(String host, int port, String pin, String token) {
+    @Override public String toString() { return "UpdatePeer[" + host + ":" + port + "]"; }
+    public UpdatePeer {
+        if (!pin.matches("[a-f0-9]{64}") || !token.matches("[a-f0-9]{64}"))
+            throw new IllegalArgumentException("Invalid Minezone update profile");
+    }
+
+    private SSLSocketFactory factory() throws Exception {
+        var ssl = SSLContext.getInstance("TLSv1.3");
+        ssl.init(null, new TrustManager[]{new X509TrustManager() {
+            public void checkClientTrusted(X509Certificate[] chain,String type) throws CertificateException {
+                throw new CertificateException();
+            }
+            public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+            public void checkServerTrusted(X509Certificate[] chain,String type) throws CertificateException {
+                chain[0].checkValidity();
+                try {
+                    byte[] digest = MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded());
+                    if (!MessageDigest.isEqual(digest, HexFormat.of().parseHex(pin)))
+                        throw new CertificateException("Minezone certificate mismatch");
+                } catch (NoSuchAlgorithmException e) { throw new CertificateException(e); }
+            }
+        }}, null);
+        return ssl.getSocketFactory();
+    }
+
+    private void get(String id, long expected, OutputStream target, LongConsumer progress) throws Exception {
+        try (var socket = new Socket()) {
+            socket.connect(new InetSocketAddress(host, port), 6000);
+            socket.setSoTimeout(15000);
+            new DataOutputStream(socket.getOutputStream()).writeInt(Pack.MAGIC);
+            try (var tls = (SSLSocket) factory().createSocket(socket, host, port, true)) {
+                tls.setEnabledProtocols(new String[]{"TLSv1.3"});
+                tls.setSoTimeout(15000);
+                tls.startHandshake();
+                tls.getOutputStream().write(HexFormat.of().parseHex(token + id));
+                var in = new DataInputStream(tls.getInputStream());
+                long left = in.readLong();
+                if (expected < 0 ? left < 4 || left > Pack.MAX_INDEX : left != expected)
+                    throw new IOException("Unexpected response size");
+                byte[] buffer = new byte[65536];
+                while (left > 0) {
+                    int n = in.read(buffer, 0, (int)Math.min(buffer.length,left));
+                    if (n < 0) throw new EOFException();
+                    target.write(buffer,0,n);
+                    left -= n;
+                    progress.accept(n);
+                }
+            }
+        }
+    }
+
+    public byte[] manifest() throws Exception {
+        var index = new ByteArrayOutputStream();
+        get(Pack.INDEX,-1,index,n -> {});
+        return index.toByteArray();
+    }
+
+    public List<Pack.Entry> check(Path mods) throws Exception {
+        return missing(mods,manifest());
+    }
+
+    public static List<Pack.Entry> missing(Path mods, byte[] index) throws Exception {
+        List<Pack.Entry> needed = new ArrayList<>();
+        for (var entry : Pack.decode(index)) {
+            Path local = mods.resolve(entry.name());
+            if (!Files.isRegularFile(local,LinkOption.NOFOLLOW_LINKS) ||
+                    Files.size(local) != entry.size() || !Pack.hash(local).equals(entry.hash())) needed.add(entry);
+        }
+        return List.copyOf(needed);
+    }
+
+    public void download(Pack.Entry e, Path stage, LongConsumer progress) throws Exception {
+        Path file = stage.resolve(e.name());
+        try (var out = Files.newOutputStream(file,StandardOpenOption.CREATE_NEW)) {
+            get(e.hash(),e.size(),out,progress);
+        }
+        if (!Pack.hash(file).equals(e.hash())) throw new IOException("SHA-256 mismatch: "+e.name());
+        try (var jar = new java.util.jar.JarFile(file.toFile())) {
+            if (jar.size() == 0) throw new IOException("Empty jar");
+        }
+    }
+}

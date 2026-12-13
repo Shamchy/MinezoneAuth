@@ -21,11 +21,9 @@ public final class ClientEvents {
         }
         while (ClientKeys.UPDATE.consumeClick()) {
             Minecraft mc = Minecraft.getInstance();
-            if (!ClientUpdates.needed().isEmpty()) {
-                mc.setScreen(new UpdateScreen());
-            } else if (mc.player != null) {
+            if (mc.player != null) {
                 mc.player.displayClientMessage(
-                        net.minecraft.network.chat.Component.literal("§7[Minezone] Нет доступных обновлений."), true);
+                        net.minecraft.network.chat.Component.literal("§7[Minezone] Проверка обновлений выполняется при подключении."), true);
             }
         }
         while (ClientKeys.REGIONS.consumeClick()) {

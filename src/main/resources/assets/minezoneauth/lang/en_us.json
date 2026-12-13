@@ -2,5 +2,7 @@
   "key.categories.minezoneauth": "Minezone",
   "key.minezoneauth.pacify": "Pacify: hostile mobs ignore you",
   "key.minezoneauth.updates": "Client update (window)",
-  "key.minezoneauth.regions": "State borders (show/hide)"
+  "key.minezoneauth.regions": "State borders (show/hide)",
+  "minezoneauth.trust": "Trust this certificate",
+  "minezoneauth.verify": "Check SHA-256 with the admin"
 }

@@ -11,7 +11,7 @@
 | Функция | Серверная часть | Клиентская часть |
 |---|---|---|
 | **Пароли и 2FA** | `AuthManager`, `CryptoUtil`, `AuthCommands` | `AuthScreen`, `QrUtil` |
-| **Автообновление клиента** | `ServerUpdates` | `client/ClientUpdates`, `UpdateScreen` |
+| **Автообновление клиента** | `ServerUpdates` | `client/PreflightScreen`, `early/Installer` |
 
 Плюс бонусы: границы государств (`Regions`, `client/ClientRegions`), ворота переезда (`MigrationGate`, `MigrationScreen`), мирный режим мобов (`Pacify`).
 
@@ -42,8 +42,12 @@
 | Файл | Сторона | Что делает |
 |---|---|---|
 | `ServerUpdates` | сервер | Сканирует `config/minezoneauth/client-updates/`, шлёт манифест и чанки файлов |
-| `client/ClientUpdates` | клиент | Сверяет `mods/` с манифестом, качает в `mods/.updates/`, готовит `update-mods.bat` + автоперезапуск |
-| `client/UpdateScreen` | клиент | Окно обязательного обновления (скачать/описания/отсчёт) |
+| `early/UpdatePeer` | клиент | Сверяет манифест и скачивает файлы до входа в мир |
+| `client/PreflightScreen` | клиент | Показывает обновления, прогресс и выбор перезапуска |
+| `early/Installer` | клиент | После закрытия игры проверяет файлы, сохраняет старые версии и устанавливает обновления |
+| `client/LegacyScripts` | клиент | При запуске убирает распознанные BAT-файлы старого обновлятора |
+
+Для клиентов 1.3.5 сохранена доставка обновлений после входа. Механизм перезапуска определяет установленная версия клиента.
 
 Описания файлов для окна обновления: `config/minezoneauth/updates-info.json`.
 
@@ -59,18 +63,10 @@
 
 ## Сборка
 
+Для Minecraft 1.21.1 и NeoForge 21.1.268 требуется JDK 21.
+
+```sh
+./gradlew build jarJar
 ```
-gradlew build
-```
 
-Готовые jar'ы — в `build/libs/`:
-- `minezoneauth-<версия>-all.jar` — полный (ZXing внутри), ставится и клиенту, и серверу
-- `minezoneauth-<версия>.jar` — тонкий (ZXing нужен отдельно)
-
-## Выпуск новой версии
-
-1. Поднять `mod_version` в `gradle.properties`
-2. `gradlew build`
-3. Залить jar'ы в GitHub Release (тег `v<версия>`)
-4. На серверах: `mods/` + `config/minezoneauth/client-updates/` (игрокам) + запись в `updates-info.json` → перезапуск
-
+В Windows используйте `gradlew.bat build jarJar`. Артефакты сборки находятся в `build/libs/`.

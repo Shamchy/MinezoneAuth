@@ -33,20 +33,16 @@ public final class ClientPacketHandler {
         });
     }
 
-    public static void handleFileList(AuthPayloads.FileList list, IPayloadContext context) {
-        context.enqueueWork(() -> ClientUpdates.handleFileList(list));
-    }
+    // Keep the 1.3.5 wire registrations in both directions. New clients only
+    // install through the pinned transport, never via the legacy batch script.
+    public static void handleFileList(AuthPayloads.FileList list, IPayloadContext context) {}
 
-    public static void handleFileChunk(AuthPayloads.FileChunk chunk, IPayloadContext context) {
-        context.enqueueWork(() -> ClientUpdates.handleFileChunk(chunk));
-    }
+    public static void handleFileChunk(AuthPayloads.FileChunk chunk, IPayloadContext context) {}
 
-    public static void handleFileDone(AuthPayloads.FileDone done, IPayloadContext context) {
-        context.enqueueWork(() -> ClientUpdates.handleFileDone(done));
-    }
+    public static void handleFileDone(AuthPayloads.FileDone done, IPayloadContext context) {}
 
     public static void handleInfoList(AuthPayloads.InfoList list, IPayloadContext context) {
-        context.enqueueWork(() -> ClientUpdates.handleInfoList(list));
+        // Legacy wire compatibility. Modern clients receive their manifest at login.
     }
 
     public static void handleMigrationNotice(AuthPayloads.MigrationNotice notice, IPayloadContext context) {

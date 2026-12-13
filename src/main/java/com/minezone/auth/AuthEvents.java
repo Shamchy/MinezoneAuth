@@ -14,6 +14,11 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
 @EventBusSubscriber(modid = MinezoneAuth.MODID, bus = EventBusSubscriber.Bus.GAME)
 public final class AuthEvents {
+    @SubscribeEvent
+    public static void onStop(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
+        com.minezone.auth.early.UpdateHost.stop();
+    }
+
     private AuthEvents() {
     }
 

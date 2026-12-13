@@ -1,0 +1,46 @@
+package com.minezone.auth.mixin;
+
+import com.minezone.auth.early.UpdateHost;
+import com.mojang.authlib.GameProfile;
+import net.minecraft.network.Connection;
+import net.minecraft.network.protocol.login.*;
+import net.minecraft.server.network.ServerLoginPacketListenerImpl;
+import org.spongepowered.asm.mixin.*;
+import org.spongepowered.asm.mixin.injection.*;
+import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+import java.util.concurrent.ThreadLocalRandom;
+
+@Mixin(ServerLoginPacketListenerImpl.class)
+abstract class LoginServerMixin {
+    @Shadow @Final Connection connection;
+    @Unique private int minezone$id;
+    @Unique private volatile boolean minezone$waiting;
+    @Unique private boolean minezone$sent;
+
+    @Inject(method="verifyLoginAndFinishConnectionSetup", at=@At("HEAD"), cancellable=true)
+    private void minezone$wait(GameProfile profile, CallbackInfo ci) {
+        if (minezone$waiting) ci.cancel();
+    }
+
+    // Only offer the index after PlayerList.canPlayerLogin has accepted the profile.
+    @Inject(method="verifyLoginAndFinishConnectionSetup", cancellable=true,
+            at=@At(value="INVOKE",target="Lnet/minecraft/server/MinecraftServer;getCompressionThreshold()I",ordinal=0))
+    private void minezone$offer(GameProfile profile, CallbackInfo ci) {
+        if (minezone$sent || connection.isMemoryConnection()) return;
+        minezone$sent = true;
+        var offer = UpdateHost.offer(connection.getRemoteAddress());
+        if (offer == null) return;
+        minezone$id = ThreadLocalRandom.current().nextInt(1,Integer.MAX_VALUE);
+        minezone$waiting = true;
+        connection.send(new ClientboundCustomQueryPacket(minezone$id,offer));
+        ci.cancel();
+    }
+
+    @Inject(method="handleCustomQueryPacket", at=@At("HEAD"), cancellable=true)
+    private void minezone$answer(ServerboundCustomQueryAnswerPacket packet, CallbackInfo ci) {
+        if (minezone$waiting && packet.transactionId() == minezone$id) {
+            minezone$waiting = false;
+            ci.cancel();
+        }
+    }
+}

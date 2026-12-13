@@ -24,7 +24,7 @@ import java.util.regex.Pattern;
  * АВТООБНОВЛЕНИЕ КЛИЕНТА — СЕРВЕРНАЯ ЧАСТЬ.
  * Сканирует config/minezoneauth/client-updates/ и раздаёт файлы игрокам
  * прямо через игровое соединение (манифест + чанки по 64 КБ).
- * Парная клиентская часть — {@code com.minezone.auth.client.ClientUpdates}.
+ * Старые клиенты получают список после входа. Новые проверяют его на этапе Login.
  * Описания файлов (название мода и зачем он нужен) берутся из
  * config/minezoneauth/updates-info.json: { "file.jar": { "title": "...", "desc": "..." } }
  */
@@ -82,6 +82,16 @@ public final class ServerUpdates {
             } catch (Exception e) {
                 MinezoneAuth.LOGGER.error("ServerUpdates: не удалось прочитать {}", name, e);
             }
+        }
+        try {
+            if (net.neoforged.fml.loading.FMLEnvironment.dist.isDedicatedServer())
+                com.minezone.auth.early.Setup.initialize(DIR.getParent());
+            com.minezone.auth.early.UpdateHost.reload(DIR.getParent(),
+                manifest.stream().map(AuthPayloads.FileEntry::name).toList());
+            MinezoneAuth.LOGGER.info("MineZone update certificate SHA-256: {}",com.minezone.auth.early.UpdateHost.fingerprint());
+        } catch (Exception ex) {
+            com.minezone.auth.early.UpdateHost.stop();
+            MinezoneAuth.LOGGER.error("Early update service disabled", ex);
         }
     }
 

@@ -1,0 +1,171 @@
+package com.minezone.auth.early;
+
+import java.io.*;
+import java.nio.file.*;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongConsumer;
+
+public final class Installer {
+    public static UpdatePeer profile(Path root, String host, int port) throws IOException {
+        Path config = root.resolve("config/minezoneauth/servers.properties");
+        if (!Files.exists(config)) return null;
+        Properties profiles = new Properties();
+        try (var in = Files.newInputStream(config)) { profiles.load(in); }
+        String value = profiles.getProperty(host.toLowerCase(Locale.ROOT)+"@"+port);
+        if (value == null) return null;
+        String[] parts = value.trim().split("\\s+");
+        if (parts.length != 2) throw new IOException("Invalid Minezone update profile");
+        return new UpdatePeer(host, port, parts[0], parts[1]);
+    }
+
+    public static Path stage(Path mods, UpdatePeer peer, List<Pack.Entry> files, LongConsumer progress) throws Exception {
+        return stage(mods,peer,files,files,progress);
+    }
+
+    public static Path stage(Path mods, UpdatePeer peer, List<Pack.Entry> manifest,
+                             List<Pack.Entry> files, LongConsumer progress) throws Exception {
+        if (!manifest.containsAll(files)) throw new IOException("Unknown download");
+        Path stage = Files.createTempDirectory(mods.getParent(),".minezone-stage-");
+        for (var entry : files) peer.download(entry,stage,progress);
+        var keep = manifest.stream().filter(e -> !files.contains(e)).toList();
+        verify(mods,keep);
+        var backups = ModInventory.backups(mods,manifest,files,stage);
+        Files.write(stage.resolve("keep"),Pack.encode(keep));
+        Files.write(stage.resolve("move"),Pack.encode(backups));
+        Files.write(stage.resolve("index"),Pack.encode(files));
+        return stage;
+    }
+
+    public static void afterExit(Path stage) throws IOException {
+        prepare(stage).getOutputStream().close();
+    }
+
+    public static Process prepare(Path stage) throws IOException {
+        for (Class<?> c : List.of(Installer.class,Pack.class,Pack.Entry.class,UpdatePeer.class)) {
+            String name = c.getName().replace('.','/')+".class";
+            Path path = stage.resolve(name);
+            Files.createDirectories(path.getParent());
+            try (var in = c.getResourceAsStream("/"+name)) { Files.copy(Objects.requireNonNull(in),path); }
+        }
+        String java = Path.of(System.getProperty("java.home"),"bin",File.separatorChar=='\\'?"java.exe":"java").toString();
+        return new ProcessBuilder(java,"-cp",stage.toString(),Installer.class.getName(),"install",
+                Long.toString(ProcessHandle.current().pid()))
+            .directory(stage.toFile()).redirectErrorStream(true)
+            .redirectOutput(stage.resolve("install.log").toFile()).start();
+    }
+
+    // The anonymous pipe is owned by this JVM and the waiting installer only.
+    public static void requestRestart(Process helper, List<String> command) throws IOException {
+        try (var out = new DataOutputStream(new BufferedOutputStream(helper.getOutputStream()))) {
+            out.writeUTF(Path.of("").toAbsolutePath().toString());
+            out.writeInt(command.size());
+            for (String arg : command) out.writeUTF(arg);
+        }
+    }
+
+    private static ProcessBuilder readRestart() {
+        try (var in = new DataInputStream(new BufferedInputStream(System.in))) {
+            File cwd = new File(in.readUTF());
+            int count = in.readInt();
+            if (!cwd.isDirectory() || count < 2 || count > 16384) return null;
+            List<String> args = new ArrayList<>();
+            for (int i=0;i<count;i++) args.add(in.readUTF());
+            return new ProcessBuilder(args).directory(cwd)
+                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
+                    .redirectError(ProcessBuilder.Redirect.DISCARD);
+        } catch (IOException incomplete) {
+            return null;
+        }
+    }
+
+    private static void verify(Path dir, List<Pack.Entry> entries) throws IOException {
+        for (var e : entries) {
+            Path file = dir.resolve(e.name());
+            if (!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS) ||
+                    Files.size(file) != e.size() || !Pack.hash(file).equals(e.hash()))
+                throw new IOException("File changed before installation: "+e.name());
+        }
+    }
+
+    public static void apply(Path mods, Path stage) throws Exception {
+        var entries = Pack.decode(Files.readAllBytes(stage.resolve("index")));
+        verify(stage,entries);
+        var keep = Pack.decode(Files.readAllBytes(stage.resolve("keep")));
+        var move = Pack.decode(Files.readAllBytes(stage.resolve("move")));
+        verify(mods,keep);
+        verify(mods,move);
+        Path backup = Files.createDirectory(stage.resolve("backup"));
+        List<Path> moved = new ArrayList<>(), installed = new ArrayList<>();
+        try {
+            for (var e : move) {
+                Path old = mods.resolve(e.name());
+                Files.move(old,backup.resolve(e.name()));
+                moved.add(old);
+                System.out.println("Backup: "+e.name()+" -> "+backup);
+            }
+            for (var entry : entries) {
+                Path target = mods.resolve(entry.name());
+                Files.move(stage.resolve(entry.name()),target);
+                installed.add(target);
+                System.out.println("Installed: "+entry.name());
+            }
+        } catch (Exception failure) {
+            for (Path path : installed) Files.move(path,stage.resolve(path.getFileName()));
+            for (Path path : moved) {
+                Files.move(backup.resolve(path.getFileName()),path);
+                System.out.println("Restored: "+path);
+            }
+            throw failure;
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        Path here = Path.of("").toAbsolutePath();
+        if (args.length == 2 && args[0].equals("install") && here.getFileName().toString().startsWith(".minezone-stage-")) {
+            var parent = ProcessHandle.of(Long.parseLong(args[1]));
+            ProcessBuilder restart = readRestart();
+            if (parent.isPresent()) parent.get().onExit().get(1,TimeUnit.DAYS);
+            apply(here.getParent().resolve("mods"),here);
+            if (restart != null) {
+                try {
+                    Process game = restart.start();
+                    System.out.println("Started game JVM, pid="+game.pid());
+                    if (game.waitFor(10,TimeUnit.SECONDS) && game.exitValue()!=0)
+                        System.err.println("Early exit "+game.exitValue()+". Start manually and check logs/latest.log.");
+                } catch (IOException | RuntimeException failure) {
+                    System.err.println("Restart failed ("+failure.getClass().getSimpleName()+"). Start manually.");
+                }
+            }
+        } else if (args.length == 3 && args[0].equals("preload")) {
+            try {
+                Class.forName("com.electronwill.nightconfig.toml.TomlParser");
+            } catch (ClassNotFoundException standalone) {
+                var dir = Files.createTempDirectory("minezone-parser-");
+                dir.toFile().deleteOnExit();
+                String cp = System.getProperty("java.class.path");
+                for (String lib : List.of("core","toml")) {
+                    Path jar = dir.resolve(lib+".jar");
+                    try (var in = Installer.class.getResourceAsStream("/META-INF/minezone-preload/"+lib+".bin")) {
+                        if (in == null) throw new IOException("Missing embedded parser: "+lib);
+                        Files.copy(in,jar);
+                    }
+                    jar.toFile().deleteOnExit();
+                    cp += File.pathSeparator+jar;
+                }
+                int status = new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString(),
+                    "-cp",cp,Installer.class.getName(),"preload",args[1],args[2]).inheritIO().start().waitFor();
+                if (status != 0) throw new IOException("Preload failed");
+                return;
+            }
+            var peer = Objects.requireNonNull(profile(here,args[1],Integer.parseInt(args[2])));
+            var mods = here.resolve("mods");
+            var raw = peer.manifest();
+            var manifest = Pack.decode(raw);
+            var list = UpdatePeer.missing(mods,raw);
+            if (!list.isEmpty() || !ModInventory.backups(mods,manifest,list,null).isEmpty())
+                apply(mods,stage(mods,peer,manifest,list,n -> {}));
+        } else throw new IllegalArgumentException("Expected preload HOST PORT");
+        System.out.println("Minezone update complete");
+    }
+}
