@@ -89,6 +89,7 @@ public final class ServerUpdates {
             com.minezone.auth.early.UpdateHost.reload(DIR.getParent(),
                 manifest.stream().map(AuthPayloads.FileEntry::name).toList());
             MinezoneAuth.LOGGER.info("MineZone update certificate SHA-256: {}",com.minezone.auth.early.UpdateHost.fingerprint());
+            MinezoneAuth.LOGGER.info("MineZone UpdateModpackPort={} (0 = game port)",com.minezone.auth.early.UpdateHost.port());
         } catch (Exception ex) {
             com.minezone.auth.early.UpdateHost.stop();
             MinezoneAuth.LOGGER.error("Early update service disabled", ex);

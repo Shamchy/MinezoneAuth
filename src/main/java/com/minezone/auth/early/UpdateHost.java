@@ -47,11 +47,56 @@ public final class UpdateHost {
         index = Pack.encode(entries);
     }
 
-    public static void reload(Path config, List<String> names) throws Exception {
-        active = Files.exists(config.resolve("host.properties")) ? new UpdateHost(config, names) : null;
+    private static Channel listener;
+    private static EventLoopGroup loops;
+    private static volatile int boundPort;
+
+    public static synchronized void reload(Path config, List<String> names) throws Exception {
+        Path properties = config.resolve("host.properties");
+        if (!Files.exists(properties)) { stop(); return; }
+        var next = new UpdateHost(config, names);
+        Properties settings = new Properties();
+        Path portFile = config.resolve("update-port.properties");
+        if (Files.exists(portFile)) {
+            try (var in = Files.newInputStream(portFile)) { settings.load(in); }
+        }
+        int port = Integer.parseInt(settings.getProperty("UpdateModpackPort", "0").trim());
+        if (port < 0 || port > 65535) throw new IllegalArgumentException("Invalid UpdateModpackPort");
+        if (port != boundPort) {
+            stop();
+            if (port != 0) {
+                loops = new io.netty.channel.nio.NioEventLoopGroup(2);
+                try {
+                    listener = new io.netty.bootstrap.ServerBootstrap().group(loops)
+                        .channel(io.netty.channel.socket.nio.NioServerSocketChannel.class)
+                        .childHandler(new ChannelInitializer<Channel>() {
+                            @Override protected void initChannel(Channel ch) {
+                                var host = active;
+                                if (host == null) { ch.close(); return; }
+                                ch.pipeline().addLast(new io.netty.handler.timeout.ReadTimeoutHandler(15),
+                                    host.new Probe(true));
+                            }
+                        }).bind(port).syncUninterruptibly().channel();
+                    boundPort = port;
+                } catch (Exception ex) { stop(); throw ex; }
+            }
+        }
+        active = next;
     }
 
-    public static void stop() { active = null; }
+    public static synchronized void stop() {
+        active = null;
+        boundPort = 0;
+        if (listener != null) listener.close().syncUninterruptibly();
+        // On Linux the selector may retain the listening descriptor until deregistration.
+        // Reload runs on the server thread. Finish deregistration before a new bind.
+        if (loops != null) loops.shutdownGracefully(0, 5, java.util.concurrent.TimeUnit.SECONDS)
+            .syncUninterruptibly();
+        listener = null;
+        loops = null;
+    }
+
+    public static int port() { return boundPort; }
 
     public static String fingerprint() { return active == null ? null : active.pin; }
 
@@ -61,9 +106,7 @@ public final class UpdateHost {
         long now = System.nanoTime();
         host.grants.values().removeIf(g -> now - g.expires() >= 0);
         if (host.grants.size() >= 4096) return null;
-        byte[] key = new byte[32];
-        host.rng.nextBytes(key);
-        String ticket = HexFormat.of().formatHex(key);
+        String ticket = LoginOffer.issueTicket(host.rng, boundPort);
         host.grants.put(ticket,new Grant(ip.getAddress(),now + java.util.concurrent.TimeUnit.MINUTES.toNanos(30)));
         return new LoginOffer(host.pin,ticket,host.index);
     }
@@ -78,14 +121,17 @@ public final class UpdateHost {
 
     public static void attach(ChannelPipeline pipeline) {
         var host = active;
-        if (host != null) pipeline.addBefore("splitter", "mz_probe", host.new Probe());
+        if (host != null) pipeline.addBefore("splitter", "mz_probe", host.new Probe(false));
     }
 
     private final class Probe extends ByteToMessageDecoder {
+        private final boolean dedicated;
+        Probe(boolean dedicated) { this.dedicated = dedicated; }
         @Override protected void decode(ChannelHandlerContext ctx, ByteBuf buf, List<Object> out) {
             int length = Math.min(4, buf.readableBytes());
             for (int i = 0; i < length; i++) {
                 if (buf.getByte(buf.readerIndex()+i) != (byte)(Pack.MAGIC >>> (24-8*i))) {
+                    if (dedicated) { buf.skipBytes(buf.readableBytes()); ctx.close(); return; }
                     ctx.pipeline().remove(this);
                     return;
                 }

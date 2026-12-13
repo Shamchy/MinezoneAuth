@@ -46,7 +46,7 @@ public final class PreflightScreen extends Screen {
                 var ip = (java.net.InetSocketAddress)connection.getRemoteAddress();
                 var address = ServerAddress.parseString(server);
                 screen.address = address.getHost().toLowerCase(java.util.Locale.ROOT)+"@"+address.getPort();
-                screen.peer = new UpdatePeer(ip.getAddress().getHostAddress(),ip.getPort(),offer.pin(),offer.ticket());
+                screen.peer = new UpdatePeer(ip.getAddress().getHostAddress(),offer.updatePort(ip.getPort()),offer.pin(),offer.ticket());
                 String id = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256")
                     .digest(screen.address.getBytes(java.nio.charset.StandardCharsets.UTF_8)));
                 screen.pinFile = FMLPaths.CONFIGDIR.get().resolve("minezoneauth/trusted").resolve(id+".sha256");

@@ -58,6 +58,35 @@ public class EarlySmoke {
                 throw new AssertionError("Updated query decode");
             buf.release();
             System.out.println("PASS: vanilla and new login query decoding");
+            if (decoded.updatePort(port) != port) throw new AssertionError("Default game port");
+            int separate;
+            try (var reserved = new ServerSocket(0)) { separate = reserved.getLocalPort(); }
+            Path settings = root.resolve("update-port.properties");
+            Files.writeString(settings, "UpdateModpackPort="+separate);
+            UpdateHost.reload(root,List.of(name));
+            UpdateHost.reload(root,List.of(name));
+            var dedicated = UpdateHost.offer(new InetSocketAddress("127.0.0.1",port));
+            var wire = new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+            dedicated.write(wire);
+            var received = LoginOffer.read(wire);
+            wire.release();
+            if (received.updatePort(port) != separate) throw new AssertionError("Missing update port");
+            for (int target : new int[]{separate, port}) {
+                var testPeer = new UpdatePeer("127.0.0.1",target,pin,received.ticket());
+                var entry = testPeer.check(mods).getFirst();
+                testPeer.download(entry,Files.createTempDirectory(root,"download"),n->{});
+            }
+            Files.writeString(settings,"UpdateModpackPort=0");
+            UpdateHost.reload(root,List.of(name));
+            try (var socket = new Socket("127.0.0.1",separate)) { throw new AssertionError("Port still open"); }
+            catch (ConnectException expected) {}
+            Files.writeString(settings,"UpdateModpackPort="+separate);
+            UpdateHost.reload(root,List.of(name));
+            if (UpdateHost.port()!=separate) throw new AssertionError("Port rebind failed");
+            Files.writeString(settings,"UpdateModpackPort=0");
+            UpdateHost.reload(root,List.of(name));
+            offer=UpdateHost.offer(new InetSocketAddress("127.0.0.1",port));
+            System.out.println("PASS: dedicated TLS download, legacy port, reload and shutdown");
             var autoPeer=new UpdatePeer("127.0.0.1",port,offer.pin(),offer.ticket());
             if (!autoPeer.check(mods).equals(UpdatePeer.missing(mods,offer.index())))throw new AssertionError("Invalid offer");
             var wrong=UpdateHost.offer(new InetSocketAddress("192.0.2.1",port));
@@ -118,6 +147,6 @@ public class EarlySmoke {
             Installer.afterExit(pending);
             System.out.println("PENDING="+pending);
             server.close().sync();
-        } finally {loop.shutdownGracefully().sync();}
+        } finally {UpdateHost.stop(); loop.shutdownGracefully().sync();}
     }
 }
