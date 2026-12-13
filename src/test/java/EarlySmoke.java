@@ -9,6 +9,46 @@ import java.net.*;
 import java.security.*;
 
 public class EarlySmoke {
+    private static void fixture(Path path, String id, String version) throws Exception {
+        try (var jar = new java.util.jar.JarOutputStream(Files.newOutputStream(path))) {
+            jar.putNextEntry(new java.util.jar.JarEntry("META-INF/neoforge.mods.toml"));
+            jar.write(("[[mods]]\nmodId=\"" + id + "\"\nversion=\"" + version + "\"\n")
+                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+    }
+
+    private static void checkLauncher(Path root, String jar, String next, String version, int port) throws Exception {
+        Path profile = Files.createDirectory(root.resolve(version));
+        Path mods = Files.createDirectory(profile.resolve("mods"));
+        Path config = Files.createDirectories(profile.resolve("config/minezoneauth"));
+        Files.copy(root.resolve("config/minezoneauth/servers.properties"), config.resolve("servers.properties"));
+        Path old = mods.resolve("minezoneauth-" + version + ".jar");
+        fixture(old, "minezoneauth", version);
+        String oldHash = Pack.hash(old);
+        Map<Path, String> unrelated = new HashMap<>();
+        for (String id : List.of("xaeroworldmap", "xaerominimap", "xaerolib")) {
+            Path path = mods.resolve(id + "-1.0.jar");
+            fixture(path, id, "1.0");
+            unrelated.put(path, Pack.hash(path));
+        }
+        var preload = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", Path.of(jar).toAbsolutePath().toString(), Installer.class.getName(), "preload",
+                "127.0.0.1", Integer.toString(port)).directory(profile.toFile()).inheritIO();
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (preload.start().waitFor() != 0 || Files.exists(old)
+                    || !Pack.hash(mods.resolve(next)).equals(Pack.hash(Path.of(jar))))
+                throw new AssertionError("Launcher migration failed for " + version);
+            for (var entry : unrelated.entrySet())
+                if (!Pack.hash(entry.getKey()).equals(entry.getValue())) throw new AssertionError("Xaero changed");
+            try (var paths = Files.walk(profile)) {
+                var copies = paths.filter(path -> path.endsWith(Path.of("backup").resolve(old.getFileName()))).toList();
+                if (copies.size() != 1 || !Pack.hash(copies.getFirst()).equals(oldHash))
+                    throw new AssertionError("Missing or repeated backup for " + version);
+            }
+        }
+        System.out.println("PASS: launcher preload with " + version + " metadata, backup, Xaero and recheck");
+    }
+
     public static void main(String[] args) throws Exception {
         Path root=Files.createTempDirectory("mz-test");
         Path mods=Files.createDirectory(root.resolve("mods"));
@@ -158,6 +198,18 @@ public class EarlySmoke {
             Files.copy(Path.of(args[2]),migration.resolve("minezoneauth-0.0.1.jar"));
             String next=Path.of(args[1]).getFileName().toString();
             Files.copy(Path.of(args[1]),files.resolve(next));
+            String versionName = next.substring("minezoneauth-".length()).replaceFirst("(-all)?\\.jar$", "");
+            if (!ServerManifest.isCurrentAuth(files.resolve(next), versionName)
+                    || ServerManifest.isCurrentAuth(files.resolve(next), "0.1.0"))
+                throw new AssertionError("Unexpected legacy upgrade selection");
+            var stableName = root.resolve("minezoneauth-" + versionName + ".jar");
+            Files.copy(Path.of(args[2]), stableName);
+            if (ServerManifest.isCurrentAuth(stableName, versionName))
+                throw new AssertionError("Thin JAR accepted");
+            Files.copy(files.resolve(next), stableName, StandardCopyOption.REPLACE_EXISTING);
+            if (!ServerManifest.isCurrentAuth(stableName, versionName))
+                throw new AssertionError("Full release JAR not accepted");
+            System.out.println("PASS: legacy selection requires the current full Auth JAR");
             UpdateHost.reload(root,List.of(next));
             var update=UpdateHost.offer(new InetSocketAddress("127.0.0.1",port));
             var session=new UpdatePeer("127.0.0.1",port,update.pin(),update.ticket());
@@ -165,6 +217,8 @@ public class EarlySmoke {
             if (Files.exists(migration.resolve("minezoneauth-0.0.1.jar")) ||
                 !Pack.hash(migration.resolve(next)).equals(Pack.hash(Path.of(args[1])))) throw new AssertionError();
             System.out.println("PASS: new installer replaces the previous filename with the packaged MinezoneAuth JAR");
+            for (String version : List.of("1.3.5", "1.3.6"))
+                checkLauncher(root, args[1], next, version, port);
             if (args.length == 5) PreviousUpdater.run(root, files, port, next, Path.of(args[3]), Path.of(args[4]));
             UpdateHost.reload(root,List.of(name));
             System.out.println("PASS: passthrough, TLS, token, manifest, SHA256, backup, update, recheck, tamper");

@@ -1,122 +1,58 @@
 package com.minezone.auth;
 
-import com.google.gson.JsonElement;
-import com.google.gson.JsonObject;
-import com.google.gson.JsonParser;
 import com.minezone.auth.early.ServerManifest;
+import com.minezone.auth.early.Setup;
+import com.minezone.auth.early.UpdateHost;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.fml.ModList;
+import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.fml.loading.FMLPaths;
 import net.neoforged.neoforge.network.PacketDistributor;
 
-import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.security.MessageDigest;
-import java.util.ArrayList;
-import java.util.HashMap;
+import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.List;
-import java.util.Map;
 
-/**
- * АВТООБНОВЛЕНИЕ КЛИЕНТА — СЕРВЕРНАЯ ЧАСТЬ.
- * Сканирует config/minezoneauth/client-updates/ и раздаёт файлы игрокам
- * прямо через игровое соединение (манифест + чанки по 64 КБ).
- * Старые клиенты получают список после входа. Новые проверяют его на этапе Login.
- * Описания файлов (название мода и зачем он нужен) берутся из
- * config/minezoneauth/updates-info.json: { "file.jar": { "title": "...", "desc": "..." } }
- */
+/** Раздача JAR через TLS на этапе Login. Старые игровые каналы остаются для совместимости. */
 public final class ServerUpdates {
-    private static final Path DIR = FMLPaths.CONFIGDIR.get().resolve("minezoneauth").resolve("client-updates");
-    private static final int CHUNK = 64 * 1024;
-    private static final long CACHE_LIMIT = 16L * 1024L * 1024L;
+    private static boolean hasUpdates;
+    private static Upgrade upgrade;
 
-    private static final List<AuthPayloads.FileEntry> manifest = new ArrayList<>();
-    private static List<AuthPayloads.FileEntry> legacyManifest = List.of();
-    private static final Map<String, byte[]> cache = new HashMap<>();
-    private static final Map<String, Info> infoMap = new HashMap<>();
+    private ServerUpdates() {}
 
-    private record Info(String title, String desc) {
-    }
-
-    private ServerUpdates() {
-    }
-
-    /** Пересканировать папку с файлами (вызывается при старте сервера). */
     public static void reload() {
-        manifest.clear();
-        cache.clear();
-        readInfo();
-        List<Path> files = List.of();
+        hasUpdates = false;
+        upgrade = null;
+        var config = FMLPaths.CONFIGDIR.get().resolve("minezoneauth");
+        var dir = config.resolve("client-updates");
         try {
-            Files.createDirectories(DIR);
-            try (var stream = Files.list(DIR)) {
-                files = stream.toList();
+            Files.createDirectories(dir);
+            List<String> names;
+            try (var stream = Files.list(dir)) {
+                names = ServerManifest.select(stream.toList(), (file, reason) ->
+                        MinezoneAuth.LOGGER.warn("ServerUpdates: пропущен {} ({})", file.getFileName(), reason))
+                        .stream().map(path -> path.getFileName().toString()).toList();
             }
-        } catch (IOException e) {
-            MinezoneAuth.LOGGER.error("ServerUpdates: не удалось открыть {}", DIR, e);
-        }
-        for (Path p : ServerManifest.select(files, (file, reason) ->
-                MinezoneAuth.LOGGER.warn("ServerUpdates: пропущен {} ({})", file.getFileName(), reason))) {
-            String name = p.getFileName().toString();
-            try {
-                byte[] data = Files.readAllBytes(p);
-                String sha1 = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(data));
-                manifest.add(new AuthPayloads.FileEntry(name, data.length, sha1));
-                if (data.length <= CACHE_LIMIT) {
-                    cache.put(name, data);
+            hasUpdates = !names.isEmpty();
+            if (FMLEnvironment.dist.isDedicatedServer()) Setup.initialize(config);
+            UpdateHost.reload(config, names);
+            if (UpdateHost.fingerprint() != null) {
+                try {
+                    upgrade = upgrade(dir, names, serverVersion());
+                } catch (Exception ex) {
+                    MinezoneAuth.LOGGER.error("Legacy Auth upgrade unavailable", ex);
                 }
-                MinezoneAuth.LOGGER.info("ServerUpdates: файл {} ({} байт)", name, data.length);
-            } catch (Exception e) {
-                MinezoneAuth.LOGGER.error("ServerUpdates: не удалось прочитать {}", name, e);
+                names.forEach(name -> MinezoneAuth.LOGGER.info("ServerUpdates: файл {}", name));
             }
-        }
-        try {
-            if (net.neoforged.fml.loading.FMLEnvironment.dist.isDedicatedServer())
-                com.minezone.auth.early.Setup.initialize(DIR.getParent());
-            com.minezone.auth.early.UpdateHost.reload(DIR.getParent(),
-                manifest.stream().map(AuthPayloads.FileEntry::name).toList());
-            MinezoneAuth.LOGGER.info("MineZone update certificate SHA-256: {}",com.minezone.auth.early.UpdateHost.fingerprint());
-            MinezoneAuth.LOGGER.info("MineZone UpdateModpackPort={} (0 = game port)",com.minezone.auth.early.UpdateHost.port());
+            MinezoneAuth.LOGGER.info("MineZone update certificate SHA-256: {}", UpdateHost.fingerprint());
+            MinezoneAuth.LOGGER.info("MineZone UpdateModpackPort={} (0 = game port)", UpdateHost.port());
         } catch (Exception ex) {
-            com.minezone.auth.early.UpdateHost.stop();
+            UpdateHost.stop();
             MinezoneAuth.LOGGER.error("Early update service disabled", ex);
-        }
-        var bootstrap = ServerManifest.legacyBootstrap(DIR,
-                manifest.stream().map(AuthPayloads.FileEntry::name).toList(),
-                com.minezone.auth.early.UpdateHost.fingerprint() != null);
-        legacyManifest = bootstrap == null ? List.copyOf(manifest)
-                : manifest.stream().filter(entry -> entry.name().equals(bootstrap)).toList();
-    }
-
-    /** Отправить описания файлов (только в ответ на InfoRequest — старые клиенты их не просят). */
-    public static void sendInfo(ServerPlayer p) {
-        List<AuthPayloads.InfoEntry> entries = new ArrayList<>();
-        for (AuthPayloads.FileEntry e : legacyManifest) {
-            Info info = infoMap.getOrDefault(e.name(), new Info(e.name(), "Новый файл сборки сервера"));
-            entries.add(new AuthPayloads.InfoEntry(e.name(), info.title(), info.desc()));
-        }
-        PacketDistributor.sendToPlayer(p, new AuthPayloads.InfoList(entries));
-    }
-
-    /** Читаем описания модов: config/minezoneauth/updates-info.json. */
-    private static void readInfo() {
-        infoMap.clear();
-        Path f = FMLPaths.CONFIGDIR.get().resolve("minezoneauth").resolve("updates-info.json");
-        try {
-            if (!Files.exists(f)) {
-                return;
-            }
-            JsonObject root = JsonParser.parseString(Files.readString(f)).getAsJsonObject();
-            for (Map.Entry<String, JsonElement> e : root.entrySet()) {
-                JsonObject o = e.getValue().getAsJsonObject();
-                String title = o.has("title") ? o.get("title").getAsString() : e.getKey();
-                String desc = o.has("desc") ? o.get("desc").getAsString() : "";
-                infoMap.put(e.getKey(), new Info(title, desc));
-            }
-        } catch (Exception ex) {
-            MinezoneAuth.LOGGER.error("ServerUpdates: ошибка чтения updates-info.json", ex);
         }
     }
 
@@ -126,43 +62,68 @@ public final class ServerUpdates {
                 .orElse("?");
     }
 
-    static boolean hasUpdates() { return !manifest.isEmpty(); }
+    static boolean hasUpdates() { return hasUpdates; }
 
-    /** Отправить манифест игроку (при входе). */
-    public static void sendManifest(ServerPlayer p) {
-        PacketDistributor.sendToPlayer(p, new AuthPayloads.FileList(serverVersion(), legacyManifest));
-    }
+    static boolean offersCurrentAuth() { return upgrade != null; }
 
-    /** Обработать запрос файла от клиента: стримим чанками + финальный ack. */
-    public static void handleRequest(ServerPlayer p, String name) {
-        AuthPayloads.FileEntry entry = legacyManifest.stream()
-                .filter(e -> e.name().equals(name))
-                .findFirst()
-                .orElse(null);
-        if (entry == null) {
-            PacketDistributor.sendToPlayer(p, new AuthPayloads.FileDone(name, false, "Файл не найден на сервере"));
-            return;
-        }
-        UpdateWarnings.stop(p);
-        com.minezone.auth.early.SyncTracker.requested(p.getUUID(),entry.name(),System.currentTimeMillis());
-        byte[] data = cache.get(name);
-        if (data == null) {
-            try {
-                data = Files.readAllBytes(DIR.resolve(name));
-            } catch (IOException e) {
-                MinezoneAuth.LOGGER.error("ServerUpdates: ошибка чтения {}", name, e);
-                PacketDistributor.sendToPlayer(p, new AuthPayloads.FileDone(name, false, "Ошибка чтения файла на сервере"));
-                return;
+    record Upgrade(AuthPayloads.FileEntry entry, byte[] bytes) {
+        void chunks(java.util.function.Consumer<AuthPayloads.FileChunk> send) {
+            int size = 64 * 1024;
+            int total = (bytes.length + size - 1) / size;
+            for (int i = 0; i < total; i++) {
+                send.accept(new AuthPayloads.FileChunk(entry.name(), i, total,
+                        Arrays.copyOfRange(bytes, i * size, Math.min(bytes.length, (i + 1) * size))));
             }
         }
-        int total = (data.length + CHUNK - 1) / CHUNK;
-        for (int i = 0; i < total; i++) {
-            int from = i * CHUNK;
-            int to = Math.min(data.length, from + CHUNK);
-            byte[] slice = new byte[to - from];
-            System.arraycopy(data, from, slice, 0, slice.length);
-            PacketDistributor.sendToPlayer(p, new AuthPayloads.FileChunk(name, i, total, slice));
+    }
+
+    static Upgrade upgrade(Path dir, List<String> names, String version) throws Exception {
+        for (String name : names) {
+            var path = dir.resolve(name);
+            if (!ServerManifest.isCurrentAuth(path, version)) continue;
+            try (var in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+                int limit = 16 * 1024 * 1024;
+                byte[] bytes = in.readNBytes(limit + 1);
+                if (bytes.length == 0 || bytes.length > limit) return null;
+                // SHA-1 is required by the 1.3.x wire format. Login TLS uses SHA-256.
+                var digest = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(bytes));
+                return new Upgrade(new AuthPayloads.FileEntry(name, bytes.length, digest), bytes);
+            }
         }
-        PacketDistributor.sendToPlayer(p, new AuthPayloads.FileDone(name, true, ""));
+        return null;
+    }
+
+    static AuthPayloads.FileList legacyManifest(String version, Upgrade offer, boolean confirmed) {
+        return new AuthPayloads.FileList(version,
+                confirmed && offer != null ? List.of(offer.entry()) : List.of());
+    }
+
+    public static void sendManifest(ServerPlayer player) {
+        // Clear pending downloads on login. A player must opt in on this connection first.
+        PacketDistributor.sendToPlayer(player, legacyManifest(serverVersion(), upgrade, false));
+    }
+
+    static void offerUpgrade(ServerPlayer player) {
+        PacketDistributor.sendToPlayer(player, legacyManifest(serverVersion(), upgrade, UpdateWarnings.confirmed(player)));
+    }
+
+    public static void sendInfo(ServerPlayer player) {
+        var entries = upgrade != null && UpdateWarnings.confirmed(player)
+                ? List.of(new AuthPayloads.InfoEntry(upgrade.entry().name(), "MinezoneAuth",
+                        "Обновление для Windows. После перезапуска зайди снова для проверки остальных модов."))
+                : List.<AuthPayloads.InfoEntry>of();
+        PacketDistributor.sendToPlayer(player, new AuthPayloads.InfoList(entries));
+    }
+
+    public static void handleRequest(ServerPlayer player, String name) {
+        if (upgrade == null || !upgrade.entry().name().equals(name) || !UpdateWarnings.confirmed(player)) {
+            PacketDistributor.sendToPlayer(player, new AuthPayloads.FileDone(name, false,
+                    "Обновление недоступно. Проверь личное сообщение MineZone в чате."));
+            return;
+        }
+        UpdateWarnings.stop(player);
+        com.minezone.auth.early.SyncTracker.requested(player.getUUID(), name, System.currentTimeMillis());
+        upgrade.chunks(chunk -> PacketDistributor.sendToPlayer(player, chunk));
+        PacketDistributor.sendToPlayer(player, new AuthPayloads.FileDone(name, true, ""));
     }
 }

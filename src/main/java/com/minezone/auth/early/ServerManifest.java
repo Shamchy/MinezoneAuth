@@ -17,7 +17,7 @@ import java.util.jar.Attributes;
 import java.util.jar.JarFile;
 import java.util.regex.Pattern;
 
-/** Selects verified candidates before building login and legacy manifests. */
+/** Selects verified candidates before building the login manifest. */
 public final class ServerManifest {
     private static final long MAX_JAR_SIZE = 512L * 1024 * 1024;
     private static final Pattern FILE_VERSION =
@@ -67,26 +67,22 @@ public final class ServerManifest {
         }).map(List::getFirst).toList();
     }
 
-    /**
-     * The old Windows installer knows how to replace MinezoneAuth only. First install
-     * an updater with mod-ID support, then let its next login reconcile the whole pack.
-     * Keep the original distribution when there is no usable early upgrade path.
-     */
-    public static String legacyBootstrap(Path directory, List<String> names, boolean earlyAvailable) {
-        if (!earlyAvailable) return null;
-        for (String name : names) {
-            if (!name.startsWith("minezoneauth-") || !Pack.safe(name)) continue;
-            Path path = directory.resolve(name);
-            var metadata = ModInventory.metadata(path);
-            if (metadata == null || !"minezoneauth".equals(metadata.id())) continue;
-            try (var jar = new JarFile(path.toFile(), false)) {
-                if (version(metadata.version(), jar).compareTo(new ComparableVersion("1.4.1")) >= 0)
-                    return name;
-            } catch (IOException ignored) {
-                // A failed read must not leave the legacy client with an empty list.
-            }
+    /** Only the current full Auth JAR can be offered to the old Windows client. */
+    public static boolean isCurrentAuth(Path path, String version) {
+        if (!version.matches("[0-9]+\\.[0-9]+\\.[0-9]+(?:-prerelease\\.[0-9]+)?")) return false;
+        String name = path.getFileName().toString();
+        String base = "minezoneauth-" + version;
+        if (!name.equals(base + ".jar") && !name.equals(base + "-all.jar")) return false;
+        var metadata = ModInventory.metadata(path);
+        if (metadata == null || !"minezoneauth".equals(metadata.id()) || !version.equals(metadata.version()))
+            return false;
+        try (var jar = new JarFile(path.toFile(), false)) {
+            return jar.getEntry("com/minezone/auth/MinezoneAuth.class") != null
+                    && jar.getEntry("com/minezone/auth/early/Installer.class") != null
+                    && jar.getEntry("META-INF/jarjar/metadata.json") != null;
+        } catch (IOException ignored) {
+            return false;
         }
-        return null;
     }
 
     private static ComparableVersion version(String text, JarFile jar) throws IOException {

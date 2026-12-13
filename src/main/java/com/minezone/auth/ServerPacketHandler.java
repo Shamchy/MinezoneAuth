@@ -34,7 +34,6 @@ public final class ServerPacketHandler {
     public static void handleInfoRequest(AuthPayloads.InfoRequest payload, IPayloadContext context) {
         context.enqueueWork(() -> {
             if (context.player() instanceof ServerPlayer sp) {
-                UpdateWarnings.onInfoRequest(sp);
                 ServerUpdates.sendInfo(sp);
             }
         });

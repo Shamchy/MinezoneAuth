@@ -50,7 +50,7 @@ public final class AuthEvents {
         if (!sp.connection.getConnection().isMemoryConnection() && !clean.contains(sp.connection.getConnection())) {
             SyncTracker.withoutReport(sp.getUUID(),sp.getGameProfile().getName(),System.currentTimeMillis());
             if (ServerUpdates.hasUpdates()) {
-                UpdateWarnings.watch(sp, Regions.clientHas(sp, AuthPayloads.InfoRequest.TYPE));
+                UpdateWarnings.watch(sp, ServerUpdates.offersCurrentAuth());
             }
         }
         ServerUpdates.sendManifest(sp);

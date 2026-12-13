@@ -21,18 +21,6 @@ import static org.junit.Assert.fail;
 public class ServerManifestTest {
     @Rule public TemporaryFolder root = new TemporaryFolder();
 
-    @Test public void oldBatchInstallerFirstGetsOnlyAnUpgraderThatCanRemoveDuplicates() throws IOException {
-        var other = jar("minezoneauth-extra-1.7.0.jar", "other_mod", "1.7.0", null);
-        var old = jar("minezoneauth-1.3.6.jar", "minezoneauth", "1.3.6", null);
-        var auth = jar("minezoneauth-1.7.0-all.jar", "minezoneauth", "1.7.0", null);
-        Path dir = auth.getParent();
-        var names = select(old, other, auth).stream().map(p -> p.getFileName().toString()).toList();
-        assertEquals(auth.getFileName().toString(), ServerManifest.legacyBootstrap(dir, names, true));
-        assertEquals(null, ServerManifest.legacyBootstrap(dir, names, false));
-        assertEquals(null, ServerManifest.legacyBootstrap(dir,
-                List.of(other.getFileName().toString(), old.getFileName().toString()), true));
-    }
-
     @Test public void keepsDistinctIdsWithTheSameFilenamePrefix() throws IOException {
         var map = jar("sync-1.0.jar", "map_sync", "1.0", null);
         var tabs = jar("sync-2.0.jar", "tab_sync", "2.0", null);
