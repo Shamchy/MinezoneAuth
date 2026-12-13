@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **MinezoneAuth переехал в [KedrikFeeD/minezone-auth](https://github.com/KedrikFeeD/minezone-auth).**
+> Актуальный код и разработка находятся в новом приватном репозитории. Для доступа обратитесь к владельцу. Здесь публикуется копия исходников после успешной сборки.
+
 # Minezone Auth
 
 Мод авторизации и автообновления для сервера Minezone (NeoForge 1.21.1).
