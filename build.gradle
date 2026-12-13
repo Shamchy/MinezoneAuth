@@ -225,6 +225,9 @@ tasks.register('earlySmoke', JavaExec) {
         def current = tasks.named('jarJar').get().archiveFile.get().asFile.absolutePath
         def fixture = tasks.named('jar').get().archiveFile.get().asFile.absolutePath
         args fixture, current, fixture
+        if (project.hasProperty("previousClients")) {
+            args file(project.property("kitJar")), file(project.property("previousClients"))
+        }
     }
 }
 check.dependsOn tasks.named('earlySmoke')

@@ -1,6 +1,6 @@
 package com.minezone.auth.mixin;
 
-import com.minezone.auth.client.PreflightScreen;
+import com.minezone.auth.client.UpdateSession;
 import com.minezone.auth.early.LoginOffer;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
@@ -24,6 +24,6 @@ abstract class LoginClientMixin {
         if (!(packet.payload() instanceof LoginOffer offer) || serverData == null || minezone$received) return;
         minezone$received = true;
         ci.cancel();
-        minecraft.execute(() -> PreflightScreen.receive(minecraft,parent,connection,serverData.ip,offer,packet.transactionId()));
+        minecraft.execute(() -> UpdateSession.receive(minecraft,parent,connection,serverData.ip,offer,packet.transactionId()));
     }
 }

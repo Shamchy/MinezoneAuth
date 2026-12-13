@@ -10,7 +10,7 @@ public class RestartProbe {
         Path cwd=Path.of("").toAbsolutePath();
         if (args.length==0) {
             for (String mode:List.of("restart","modrinth","argfile","early-exit","cancel","failed")) {
-                Path root=Files.createTempDirectory("Minezone test ");
+                Path root=Files.createTempDirectory("Minezone test ").toRealPath();
                 boolean windowed = java.io.File.separatorChar == '\\' && mode.equals("restart");
                 String exe=Path.of(System.getProperty("java.home"),"bin",windowed ? "javaw.exe" : "java").toString();
                 String cp=String.join(java.io.File.pathSeparator, java.util.stream.Stream.of(
@@ -19,6 +19,10 @@ public class RestartProbe {
                         try { return Path.of(c.getProtectionDomain().getCodeSource().getLocation().toURI()).toString(); }
                         catch(Exception e) { throw new IllegalStateException(e); }
                     }).toList());
+                // The shutdown installer rechecks mod metadata using the packaged parser.
+                var parser = RestartProbe.class.getResource("/META-INF/minezone-preload/core.bin");
+                cp += java.io.File.pathSeparator + Path.of(Objects.requireNonNull(parser).toURI())
+                        .getParent().getParent().getParent();
                 var cmd = new ArrayList<>(List.of(exe));
                 if (mode.equals("argfile")) {
                     Files.writeString(root.resolve("vm.args"), "-Dprobe=ok -cp \"" + cp.replace('\\','/') + "\"");

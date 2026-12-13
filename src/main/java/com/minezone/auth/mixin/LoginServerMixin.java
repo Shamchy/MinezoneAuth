@@ -1,6 +1,9 @@
 package com.minezone.auth.mixin;
 
+import com.minezone.auth.AuthEvents;
 import com.minezone.auth.early.UpdateHost;
+import com.minezone.auth.early.LoginOffer;
+import com.minezone.auth.early.SyncReport;
 import com.mojang.authlib.GameProfile;
 import net.minecraft.network.Connection;
 import net.minecraft.network.protocol.login.*;
@@ -14,6 +17,8 @@ import java.util.concurrent.ThreadLocalRandom;
 abstract class LoginServerMixin {
     @Shadow @Final Connection connection;
     @Unique private int minezone$id;
+    @Unique private GameProfile minezone$profile;
+    @Unique private LoginOffer minezone$index;
     @Unique private volatile boolean minezone$waiting;
     @Unique private boolean minezone$sent;
 
@@ -31,6 +36,8 @@ abstract class LoginServerMixin {
         var offer = UpdateHost.offer(connection.getRemoteAddress());
         if (offer == null) return;
         minezone$id = ThreadLocalRandom.current().nextInt(1,Integer.MAX_VALUE);
+        minezone$profile = profile;
+        minezone$index = offer;
         minezone$waiting = true;
         connection.send(new ClientboundCustomQueryPacket(minezone$id,offer));
         ci.cancel();
@@ -39,8 +46,18 @@ abstract class LoginServerMixin {
     @Inject(method="handleCustomQueryPacket", at=@At("HEAD"), cancellable=true)
     private void minezone$answer(ServerboundCustomQueryAnswerPacket packet, CallbackInfo ci) {
         if (minezone$waiting && packet.transactionId() == minezone$id) {
-            minezone$waiting = false;
             ci.cancel();
+            if (packet.payload() instanceof SyncReport report
+                    && !UpdateHost.acceptReport(minezone$index, minezone$profile.getId(),
+                            minezone$profile.getName(), report)) {
+                // The client is leaving for the updater. Don't race it into configuration.
+                minezone$index = null;
+                return;
+            }
+            if (minezone$index != null) {
+                if (packet.payload() == SyncReport.CLEAN) AuthEvents.markClean(connection);
+                minezone$waiting = false;
+            }
         }
     }
 }

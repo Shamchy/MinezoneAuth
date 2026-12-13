@@ -1,6 +1,12 @@
 package com.minezone.auth;
 
 import net.minecraft.network.chat.Component;
+import com.minezone.auth.early.SyncTracker;
+import com.minezone.auth.early.SyncReport;
+import net.minecraft.network.Connection;
+import java.util.Collections;
+import java.util.Set;
+import java.util.WeakHashMap;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.GameRules;
@@ -14,9 +20,20 @@ import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
 @EventBusSubscriber(modid = MinezoneAuth.MODID, bus = EventBusSubscriber.Bus.GAME)
 public final class AuthEvents {
+    // A login reply is not proof of account ownership. Clear alerts only after authorization.
+    private static final Set<Connection> clean = Collections.synchronizedSet(
+            Collections.newSetFromMap(new WeakHashMap<>()));
+
+    public static void markClean(Connection connection) {
+        clean.add(connection);
+    }
+
     @SubscribeEvent
     public static void onStop(net.neoforged.neoforge.event.server.ServerStoppingEvent event) {
         com.minezone.auth.early.UpdateHost.stop();
+        clean.clear();
+        UpdateWarnings.clear();
+        SyncTracker.clear();
     }
 
     private AuthEvents() {
@@ -30,12 +47,19 @@ public final class AuthEvents {
             return;
         }
         AuthManager.get().onJoin(sp);
+        if (!sp.connection.getConnection().isMemoryConnection() && !clean.contains(sp.connection.getConnection())) {
+            SyncTracker.withoutReport(sp.getUUID(),sp.getGameProfile().getName(),System.currentTimeMillis());
+            if (ServerUpdates.hasUpdates()) {
+                UpdateWarnings.watch(sp, Regions.clientHas(sp, AuthPayloads.InfoRequest.TYPE));
+            }
+        }
         ServerUpdates.sendManifest(sp);
         Regions.get().onLogin(sp);
     }
 
     @SubscribeEvent
     public static void onLogout(PlayerEvent.PlayerLoggedOutEvent e) {
+        UpdateWarnings.stop((ServerPlayer) e.getEntity());
         AuthManager.get().onLogout((ServerPlayer) e.getEntity());
         Regions.get().onLogout((ServerPlayer) e.getEntity());
     }
@@ -45,6 +69,24 @@ public final class AuthEvents {
         AuthManager.get().tickAll(e.getServer());
         Regions.get().tick(e.getServer());
         MigrationGate.tick(e.getServer());
+        var server = e.getServer();
+        if (server.getTickCount() % 20 != 0) return;
+        for (var player : server.getPlayerList().getPlayers()) {
+            boolean authorized = !AuthManager.get().isPending(player.getUUID()) && !MigrationGate.isLimbo(player.getUUID());
+            UpdateWarnings.tick(player, authorized);
+            if (authorized && clean.remove(player.connection.getConnection()))
+                SyncTracker.begin(player.getUUID(),player.getGameProfile().getName(),SyncReport.CLEAN,System.currentTimeMillis());
+        }
+        if (server.getTickCount() % 100 != 0) return;
+        for (var alert : SyncTracker.alerts(System.currentTimeMillis())) {
+            MinezoneAuth.LOGGER.warn("MineZone mods: {}", alert);
+            for (var player : server.getPlayerList().getPlayers()) {
+                if (player.hasPermissions(2) && !AuthManager.get().isPending(player.getUUID())
+                        && !MigrationGate.isLimbo(player.getUUID())) {
+                    player.sendSystemMessage(Component.literal("§6[Моды] §r"+alert+" §7• /mzauth mods <ник>"));
+                }
+            }
+        }
     }
 
     @SubscribeEvent

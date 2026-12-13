@@ -6,17 +6,21 @@ import net.minecraft.resources.ResourceLocation;
 import java.util.HexFormat;
 
 public record LoginOffer(String pin, String ticket, byte[] index) implements CustomQueryPayload {
-    // Keep updates_v1 byte-for-byte compatible. Legacy peers echo the entire ticket.
-    // MZPORT01 + unsigned big-endian port + 176 random bits.
+    // Keep the updates_v1 layout. Legacy peers echo the entire ticket and read the same port.
+    // MZPORT01 + unsigned big-endian port + MZR1 + 144 random bits.
     private static final String PORT_TAG = "4d5a504f52543031";
+    private static final String REPORT_TAG = "4d5a5231";
 
     static String issueTicket(java.security.SecureRandom random, int port) {
         byte[] key = new byte[32];
         random.nextBytes(key);
-        if (port != 0) {
-            java.nio.ByteBuffer.wrap(key).put(HexFormat.of().parseHex(PORT_TAG)).putShort((short)port);
-        }
+        java.nio.ByteBuffer.wrap(key).put(HexFormat.of().parseHex(PORT_TAG)).putShort((short)port)
+                .put(HexFormat.of().parseHex(REPORT_TAG));
         return HexFormat.of().formatHex(key);
+    }
+
+    public boolean supportsReports() {
+        return ticket.startsWith(PORT_TAG) && ticket.startsWith(REPORT_TAG, PORT_TAG.length() + 4);
     }
 
     public int updatePort(int gamePort) {

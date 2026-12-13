@@ -3,6 +3,7 @@ package com.minezone.auth;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.minezone.auth.early.ServerManifest;
 import net.minecraft.server.level.ServerPlayer;
 import net.neoforged.fml.ModList;
 import net.neoforged.fml.loading.FMLPaths;
@@ -17,8 +18,6 @@ import java.util.HashMap;
 import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * АВТООБНОВЛЕНИЕ КЛИЕНТА — СЕРВЕРНАЯ ЧАСТЬ.
@@ -32,9 +31,9 @@ public final class ServerUpdates {
     private static final Path DIR = FMLPaths.CONFIGDIR.get().resolve("minezoneauth").resolve("client-updates");
     private static final int CHUNK = 64 * 1024;
     private static final long CACHE_LIMIT = 16L * 1024L * 1024L;
-    private static final Pattern VERSIONED = Pattern.compile("(.*)-\\d+[^/\\\\-]*\\.jar$");
 
     private static final List<AuthPayloads.FileEntry> manifest = new ArrayList<>();
+    private static List<AuthPayloads.FileEntry> legacyManifest = List.of();
     private static final Map<String, byte[]> cache = new HashMap<>();
     private static final Map<String, Info> infoMap = new HashMap<>();
 
@@ -49,27 +48,17 @@ public final class ServerUpdates {
         manifest.clear();
         cache.clear();
         readInfo();
-        List<Path> files = new ArrayList<>();
+        List<Path> files = List.of();
         try {
             Files.createDirectories(DIR);
             try (var stream = Files.list(DIR)) {
-                files = stream.filter(Files::isRegularFile).toList();
+                files = stream.toList();
             }
         } catch (IOException e) {
             MinezoneAuth.LOGGER.error("ServerUpdates: не удалось открыть {}", DIR, e);
         }
-        // Оставляем только самую свежую версию одинаковых модов: старые jar'ы у игроков
-        // удаляются скриптом, и если бы мы раздавали и старую версию — клиент качал бы её вечно.
-        Map<String, Path> best = new HashMap<>();
-        for (Path p : files) {
-            String name = p.getFileName().toString();
-            String key = baseName(name);
-            Path old = best.get(key);
-            if (old == null || cmpVer(versionOf(name), versionOf(old.getFileName().toString())) > 0) {
-                best.put(key, p);
-            }
-        }
-        for (Path p : best.values()) {
+        for (Path p : ServerManifest.select(files, (file, reason) ->
+                MinezoneAuth.LOGGER.warn("ServerUpdates: пропущен {} ({})", file.getFileName(), reason))) {
             String name = p.getFileName().toString();
             try {
                 byte[] data = Files.readAllBytes(p);
@@ -94,53 +83,21 @@ public final class ServerUpdates {
             com.minezone.auth.early.UpdateHost.stop();
             MinezoneAuth.LOGGER.error("Early update service disabled", ex);
         }
+        var bootstrap = ServerManifest.legacyBootstrap(DIR,
+                manifest.stream().map(AuthPayloads.FileEntry::name).toList(),
+                com.minezone.auth.early.UpdateHost.fingerprint() != null);
+        legacyManifest = bootstrap == null ? List.copyOf(manifest)
+                : manifest.stream().filter(entry -> entry.name().equals(bootstrap)).toList();
     }
 
     /** Отправить описания файлов (только в ответ на InfoRequest — старые клиенты их не просят). */
     public static void sendInfo(ServerPlayer p) {
         List<AuthPayloads.InfoEntry> entries = new ArrayList<>();
-        for (AuthPayloads.FileEntry e : manifest) {
+        for (AuthPayloads.FileEntry e : legacyManifest) {
             Info info = infoMap.getOrDefault(e.name(), new Info(e.name(), "Новый файл сборки сервера"));
             entries.add(new AuthPayloads.InfoEntry(e.name(), info.title(), info.desc()));
         }
         PacketDistributor.sendToPlayer(p, new AuthPayloads.InfoList(entries));
-    }
-
-    /** Имя файла без версии: "minezoneauth-1.3.5.jar" -> "minezoneauth.jar"; без версии — как есть. */
-    private static String baseName(String name) {
-        Matcher m = VERSIONED.matcher(name);
-        return m.matches() ? m.group(1) + ".jar" : name;
-    }
-
-    /** Версия из имени файла: "minezoneauth-1.3.5.jar" -> "1.3.5"; нет — "". */
-    private static String versionOf(String name) {
-        Matcher m = VERSIONED.matcher(name);
-        if (!m.matches()) {
-            return "";
-        }
-        return name.substring(m.group(1).length() + 1, name.length() - 4);
-    }
-
-    /** Числовое сравнение версий ("1.3.10" > "1.3.9"). */
-    private static int cmpVer(String a, String b) {
-        Matcher ma = Pattern.compile("\\d+|\\D+").matcher(a);
-        Matcher mb = Pattern.compile("\\d+|\\D+").matcher(b);
-        while (ma.find() && mb.find()) {
-            String sa = ma.group();
-            String sb = mb.group();
-            if (Character.isDigit(sa.charAt(0)) && Character.isDigit(sb.charAt(0))) {
-                int c = Long.compare(Long.parseLong(sa), Long.parseLong(sb));
-                if (c != 0) {
-                    return c;
-                }
-            } else {
-                int c = sa.compareTo(sb);
-                if (c != 0) {
-                    return c;
-                }
-            }
-        }
-        return 0;
     }
 
     /** Читаем описания модов: config/minezoneauth/updates-info.json. */
@@ -169,14 +126,16 @@ public final class ServerUpdates {
                 .orElse("?");
     }
 
+    static boolean hasUpdates() { return !manifest.isEmpty(); }
+
     /** Отправить манифест игроку (при входе). */
     public static void sendManifest(ServerPlayer p) {
-        PacketDistributor.sendToPlayer(p, new AuthPayloads.FileList(serverVersion(), List.copyOf(manifest)));
+        PacketDistributor.sendToPlayer(p, new AuthPayloads.FileList(serverVersion(), legacyManifest));
     }
 
     /** Обработать запрос файла от клиента: стримим чанками + финальный ack. */
     public static void handleRequest(ServerPlayer p, String name) {
-        AuthPayloads.FileEntry entry = manifest.stream()
+        AuthPayloads.FileEntry entry = legacyManifest.stream()
                 .filter(e -> e.name().equals(name))
                 .findFirst()
                 .orElse(null);
@@ -184,6 +143,8 @@ public final class ServerUpdates {
             PacketDistributor.sendToPlayer(p, new AuthPayloads.FileDone(name, false, "Файл не найден на сервере"));
             return;
         }
+        UpdateWarnings.stop(p);
+        com.minezone.auth.early.SyncTracker.requested(p.getUUID(),entry.name(),System.currentTimeMillis());
         byte[] data = cache.get(name);
         if (data == null) {
             try {

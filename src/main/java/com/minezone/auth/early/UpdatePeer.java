@@ -61,6 +61,16 @@ public record UpdatePeer(String host, int port, String pin, String token) {
         }
     }
 
+    public void reportMissing(BitSet missing) throws Exception {
+        if (missing.length() > 512) throw new IllegalArgumentException("Invalid update report");
+        String mask = HexFormat.of().formatHex(Arrays.copyOf(missing.toByteArray(),64));
+        get(Pack.DETAILS+mask,0,OutputStream.nullOutputStream(),n -> {});
+    }
+
+    public void reportFailure() throws Exception {
+        get(Pack.FAILURE,0,OutputStream.nullOutputStream(),n -> {});
+    }
+
     public byte[] manifest() throws Exception {
         var index = new ByteArrayOutputStream();
         get(Pack.INDEX,-1,index,n -> {});

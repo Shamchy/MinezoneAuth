@@ -27,6 +27,10 @@ public class InventoryTest {
         return new Pack.Entry(path.getFileName().toString(), Files.size(path), Pack.hash(path));
     }
 
+    private Pack.Backup backupOf(Path path) throws IOException {
+        return new Pack.Backup(path.getFileName().toString(), Files.size(path), Pack.hash(path));
+    }
+
     @Before public void setup() throws Exception {
         mods = root.newFolder("mods").toPath();
         current = jar("sync-0.6.0.jar", "structurizepacksync");
@@ -39,12 +43,82 @@ public class InventoryTest {
         var corrupt = Files.writeString(mods.resolve("bad.jar"),"bad");
         var old = jar("renamed.jar","structurizepacksync");
         assertTrue(UpdatePeer.missing(mods,Pack.encode(manifest)).isEmpty());
-        assertEquals(List.of(snapshot(old)), ModInventory.backups(mods,manifest,List.of(),null));
+        assertEquals(List.of(backupOf(old)), ModInventory.backups(mods,manifest,List.of(),null));
         var stage = Installer.stage(mods,null,manifest,List.of(),n -> fail());
         Installer.apply(mods,stage);
         assertTrue(Files.exists(stage.resolve("backup/renamed.jar")));
         for (var p : List.of(current,other,multi,corrupt)) assertTrue(Files.exists(p));
         assertTrue(ModInventory.backups(mods,manifest,List.of(),null).isEmpty());
+    }
+
+    @Test public void cleanupSupportsLocalNamesOutsideTheNetworkFormat() throws Exception {
+        var oldCopies = List.of(jar("Копия sync.jar", "structurizepacksync"),
+                jar("copy!.jar", "structurizepacksync"), jar("sync-0.5.0.JAR", "structurizepacksync"));
+        var other = jar("личный!.JAR", "privateaddon");
+        var stage = Installer.stage(mods,null,manifest,List.of(),n -> fail());
+        var expected = new HashSet<Pack.Backup>();
+        for (Path old : oldCopies) {
+            expected.add(backupOf(old));
+            assertFalse(Pack.safe(old.getFileName().toString()));
+            assertThrows(IllegalArgumentException.class, () -> snapshot(old));
+        }
+        assertEquals(expected, new HashSet<>(Pack.decodeBackups(Files.readAllBytes(stage.resolve("move")))));
+        Installer.apply(mods,stage);
+        for (Path old : oldCopies) {
+            assertFalse(Files.exists(old));
+            assertTrue(Files.isRegularFile(stage.resolve("backup").resolve(old.getFileName())));
+        }
+        assertTrue(Files.exists(current));
+        assertTrue(Files.exists(other));
+    }
+
+    @Test public void caseAliasesAreComparedUsingTheActualFilesystem() throws Exception {
+        String upperName = current.getFileName().toString().toUpperCase(Locale.ROOT);
+        Path upperPath = mods.resolve(upperName);
+        boolean caseInsensitive = Files.exists(upperPath);
+        if (!caseInsensitive) jar(upperName, "structurizepacksync");
+
+        var stage = Installer.stage(mods,null,manifest,List.of(),n -> fail());
+        Installer.apply(mods,stage);
+        assertTrue(Files.exists(current));
+        assertEquals(!caseInsensitive, Files.exists(stage.resolve("backup").resolve(upperName)));
+    }
+
+    @Test public void replacingKeepsTheOriginalSpellingInTheBackup() throws Exception {
+        var stage = root.newFolder("stage").toPath();
+        Files.copy(current,stage.resolve(current.getFileName()));
+        var old = jar("SYNC-OLD.JAR", "structurizepacksync");
+        Files.delete(current);
+        var upper = Files.move(old,mods.resolve("SYNC-0.6.0.JAR"));
+        assertEquals(List.of(backupOf(upper)), ModInventory.backups(mods,manifest,manifest,stage));
+    }
+
+    @Test public void localBackupsStillRejectPaths() throws Exception {
+        String hash = Pack.hash(current);
+        for (String invalid : List.of("../old.jar", "sub/old.jar", "sub\\old.jar", "C:old.jar", "nul.jar")) {
+            assertThrows(IllegalArgumentException.class, () -> new Pack.Backup(invalid,1,hash));
+        }
+    }
+
+    @Test public void rescansForLateCopiesAndKeepsUnrelatedAdditions() throws Exception {
+        var stage = Installer.stage(mods,null,manifest,List.of(),n -> fail());
+        var late = jar("Копия!.JAR","structurizepacksync");
+        var other = jar("other.jar","anothermod");
+        Installer.apply(mods,stage);
+        assertFalse(Files.exists(late));
+        assertTrue(Files.exists(stage.resolve("backup/Копия!.JAR")));
+        assertTrue(Files.exists(other));
+    }
+
+    @Test public void newlyOccupiedDestinationStopsInstallation() throws Exception {
+        var stage = root.newFolder("stage").toPath();
+        Files.move(current,stage.resolve(current.getFileName()));
+        Files.write(stage.resolve("index"),Pack.encode(manifest));
+        for (String part : List.of("keep","move")) Files.write(stage.resolve(part),Pack.encode(List.of()));
+        var added = jar(current.getFileName().toString(),"structurizepacksync");
+        assertThrows(IOException.class,()->Installer.apply(mods,stage));
+        assertTrue(Files.exists(added));
+        assertFalse(Files.exists(stage.resolve("backup")));
     }
 
     @Test public void rejectsChangedBackupBeforeFirstMove() throws Exception {

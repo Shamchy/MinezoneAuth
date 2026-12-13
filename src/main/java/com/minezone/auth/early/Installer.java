@@ -33,7 +33,7 @@ public final class Installer {
         verify(mods,keep);
         var backups = ModInventory.backups(mods,manifest,files,stage);
         Files.write(stage.resolve("keep"),Pack.encode(keep));
-        Files.write(stage.resolve("move"),Pack.encode(backups));
+        Files.write(stage.resolve("move"),Pack.encodeBackups(backups));
         Files.write(stage.resolve("index"),Pack.encode(files));
         return stage;
     }
@@ -43,17 +43,31 @@ public final class Installer {
     }
 
     public static Process prepare(Path stage) throws IOException {
-        for (Class<?> c : List.of(Installer.class,Pack.class,Pack.Entry.class,UpdatePeer.class)) {
+        for (Class<?> c : List.of(Installer.class,Pack.class,Pack.Entry.class,Pack.Backup.class,UpdatePeer.class,
+                ModInventory.class,ModInventory.Metadata.class)) {
             String name = c.getName().replace('.','/')+".class";
             Path path = stage.resolve(name);
             Files.createDirectories(path.getParent());
             try (var in = c.getResourceAsStream("/"+name)) { Files.copy(Objects.requireNonNull(in),path); }
         }
         String java = Path.of(System.getProperty("java.home"),"bin",File.separatorChar=='\\'?"java.exe":"java").toString();
-        return new ProcessBuilder(java,"-cp",stage.toString(),Installer.class.getName(),"install",
+        String cp = withParser(stage.toString(), stage);
+        return new ProcessBuilder(java,"-cp",cp,Installer.class.getName(),"install",
                 Long.toString(ProcessHandle.current().pid()))
             .directory(stage.toFile()).redirectErrorStream(true)
             .redirectOutput(stage.resolve("install.log").toFile()).start();
+    }
+
+    private static String withParser(String cp, Path dir) throws IOException {
+        for (String lib : List.of("core", "toml")) {
+            Path jar = dir.resolve("minezone-" + lib + ".bin");
+            try (var in = Installer.class.getResourceAsStream("/META-INF/minezone-preload/"+lib+".bin")) {
+                if (in == null) throw new IOException("Missing embedded parser: "+lib);
+                Files.copy(in,jar);
+            }
+            cp += File.pathSeparator+jar;
+        }
+        return cp;
     }
 
     // The anonymous pipe is owned by this JVM and the waiting installer only.
@@ -116,20 +130,33 @@ public final class Installer {
 
     private static void verify(Path dir, List<Pack.Entry> entries) throws IOException {
         for (var e : entries) {
-            Path file = dir.resolve(e.name());
-            if (!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS) ||
-                    Files.size(file) != e.size() || !Pack.hash(file).equals(e.hash()))
-                throw new IOException("File changed before installation: "+e.name());
+            verify(dir.resolve(e.name()),e.size(),e.hash());
         }
+    }
+
+    private static void verify(Path file, long size, String hash) throws IOException {
+        if (!Files.isRegularFile(file,LinkOption.NOFOLLOW_LINKS) ||
+                Files.size(file) != size || !Pack.hash(file).equals(hash))
+            throw new IOException("File changed before installation: "+file.getFileName());
     }
 
     public static void apply(Path mods, Path stage) throws Exception {
         var entries = Pack.decode(Files.readAllBytes(stage.resolve("index")));
         verify(stage,entries);
         var keep = Pack.decode(Files.readAllBytes(stage.resolve("keep")));
-        var move = Pack.decode(Files.readAllBytes(stage.resolve("move")));
+        var move = Pack.decodeBackups(Files.readAllBytes(stage.resolve("move")));
         verify(mods,keep);
-        verify(mods,move);
+        // The launcher may add copies while the game is shutting down. Recheck ownership
+        // and hashes, but never accept a changed planned backup or a newly occupied target.
+        var manifest = new ArrayList<>(keep);
+        manifest.addAll(entries);
+        var current = ModInventory.backups(mods, manifest, entries, stage, move);
+        if (!current.containsAll(move)) throw new IOException("File changed before installation");
+        // The inventory scan can take time on large packs. Check the final plan before moving anything.
+        verify(stage,entries);
+        verify(mods,keep);
+        for (var entry : current) verify(mods.resolve(entry.name()),entry.size(),entry.hash());
+        move = current;
         Path backup = Files.createDirectory(stage.resolve("backup"));
         List<Path> moved = new ArrayList<>(), installed = new ArrayList<>();
         try {
@@ -186,16 +213,8 @@ public final class Installer {
             } catch (ClassNotFoundException standalone) {
                 var dir = Files.createTempDirectory("minezone-parser-");
                 dir.toFile().deleteOnExit();
-                String cp = System.getProperty("java.class.path");
-                for (String lib : List.of("core","toml")) {
-                    Path jar = dir.resolve(lib+".jar");
-                    try (var in = Installer.class.getResourceAsStream("/META-INF/minezone-preload/"+lib+".bin")) {
-                        if (in == null) throw new IOException("Missing embedded parser: "+lib);
-                        Files.copy(in,jar);
-                    }
-                    jar.toFile().deleteOnExit();
-                    cp += File.pathSeparator+jar;
-                }
+                String cp = withParser(System.getProperty("java.class.path"), dir);
+                for (String lib : List.of("core","toml")) dir.resolve("minezone-"+lib+".bin").toFile().deleteOnExit();
                 int status = new ProcessBuilder(Path.of(System.getProperty("java.home"),"bin","java").toString(),
                     "-cp",cp,Installer.class.getName(),"preload",args[1],args[2]).inheritIO().start().waitFor();
                 if (status != 0) throw new IOException("Preload failed");

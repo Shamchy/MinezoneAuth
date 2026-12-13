@@ -1,6 +1,8 @@
 package com.minezone.auth;
 
 import com.mojang.brigadier.arguments.StringArgumentType;
+import com.minezone.auth.early.SyncTracker;
+import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
@@ -17,6 +19,10 @@ public final class AuthCommands {
     public static void register(RegisterCommandsEvent e) {
         e.getDispatcher().register(Commands.literal("mzauth")
                 .requires(src -> src.hasPermission(2))
+                .then(Commands.literal("mods")
+                        .executes(ctx -> showMods(ctx.getSource(), null))
+                        .then(Commands.argument("nick", StringArgumentType.word())
+                                .executes(ctx -> showMods(ctx.getSource(), StringArgumentType.getString(ctx, "nick")))))
                 .then(Commands.literal("reset")
                         .then(Commands.argument("nick", StringArgumentType.word())
                                 .executes(ctx -> {
@@ -47,5 +53,12 @@ public final class AuthCommands {
                             }
                             return 1;
                         })));
+    }
+
+    private static int showMods(CommandSourceStack source, String nick) {
+        var lines = SyncTracker.list(nick, System.currentTimeMillis());
+        if (lines.isEmpty()) source.sendSuccess(() -> Component.literal("Нет сообщений о расхождениях модов."), false);
+        for (String line : lines) source.sendSuccess(() -> Component.literal(line), false);
+        return 1;
     }
 }

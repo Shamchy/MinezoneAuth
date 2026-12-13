@@ -10,16 +10,7 @@ public final class ClientPacketHandler {
     }
 
     public static void handleState(AuthPayloads.State state, IPayloadContext context) {
-        context.enqueueWork(() -> {
-            Minecraft mc = Minecraft.getInstance();
-            if (state.mode().equals("OK")) {
-                if (mc.screen instanceof AuthScreen) {
-                    mc.setScreen(null);
-                }
-                return;
-            }
-            mc.setScreen(new AuthScreen(state));
-        });
+        context.enqueueWork(() -> AccountViews.handleAuth(Minecraft.getInstance(), state));
     }
 
     public static void handlePacifyState(AuthPayloads.PacifyState state, IPayloadContext context) {
@@ -48,11 +39,7 @@ public final class ClientPacketHandler {
     public static void handleMigrationNotice(AuthPayloads.MigrationNotice notice, IPayloadContext context) {
         context.enqueueWork(() -> {
             Minecraft mc = Minecraft.getInstance();
-            mc.execute(() -> {
-                if (!(mc.screen instanceof MigrationScreen)) {
-                    mc.setScreen(new MigrationScreen(notice.address(), notice.message()));
-                }
-            });
+            mc.execute(() -> AccountViews.showMigration(mc, notice.address(), notice.message()));
         });
     }
 

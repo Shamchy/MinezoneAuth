@@ -1,166 +1,165 @@
 package com.minezone.auth.client;
 
-import com.google.zxing.common.BitMatrix;
 import com.minezone.auth.AuthPayloads;
-import net.minecraft.client.Minecraft;
+import net.minecraft.ChatFormatting;
+import java.util.List;
+import java.util.function.Consumer;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
-import net.minecraft.client.gui.components.StringWidget;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
-import net.neoforged.neoforge.network.PacketDistributor;
+import net.minecraft.util.FormattedCharSequence;
 
-public class AuthScreen extends Screen {
+/** Vanilla account form for clients that are still acquiring the compatible UI Kit. */
+final class AuthScreen extends Screen {
+    private int panelTop, panelHeight;
     private final String mode;
     private final String message;
     private final String secret;
+    private final boolean[][] qr;
+    private final Consumer<List<String>> submit;
+    private final boolean setup;
+    private final Mask password = new Mask();
+    private final Mask confirmation = new Mask();
+    private List<FormattedCharSequence> messageLines = List.of();
+    private EditBox code;
+    private enum Disclosure { HIDDEN, QR, KEY }
+    private Disclosure disclosure = Disclosure.HIDDEN;
+    private int qrScale, qrTop, formTop;
+    private boolean copied, error;
+    private EditBox passwordBox, confirmationBox;
 
-    private EditBox passwordBox;
-    private EditBox confirmBox;
-    private EditBox codeBox;
-    private BitMatrix qr;
-    private int qrTop;
-
-    private String passwordText = "";
-    private String confirmText = "";
-    private boolean updatingPassword = false;
-    private boolean updatingConfirm = false;
-
-    public AuthScreen(AuthPayloads.State state) {
-        super(Component.literal("Minezone — вход"));
+    AuthScreen(AuthPayloads.State state, boolean[][] qr, Consumer<List<String>> submit) {
+        super(Component.literal(switch (state.mode()) {
+            case "REGISTER" -> "Регистрация";
+            case "SHOW_2FA" -> "Настройка 2FA";
+            case "LOGIN_2FA" -> "Вход с подтверждением";
+            default -> "Вход в аккаунт";
+        }));
         this.mode = state.mode();
         this.message = state.message();
         this.secret = state.secret();
+        this.qr = qr;
+        this.submit = submit;
+        this.setup = mode.equals("SHOW_2FA");
     }
 
     @Override
     protected void init() {
-        int cx = this.width / 2;
-        int top = this.height / 2 - 90;
+        String previousCode = code == null ? "" : code.getValue();
 
-        StringWidget title = new StringWidget(cx - 150, top, 300, 16,
-                Component.literal(mode.equals("SHOW_2FA") ? "§6Двухфакторная защита (2FA)" : "§6Вход в аккаунт"), this.font);
-        addRenderableWidget(title);
-        top += 24;
-
-        if (!message.isEmpty()) {
-            StringWidget msg = new StringWidget(cx - 200, top, 400, 16, Component.literal("§f" + message), this.font);
-            addRenderableWidget(msg);
-            top += 20;
+        String notice = text(message).getString();
+        error = message.contains("§c") || notice.startsWith("Неверн") || notice.startsWith("Пароли не")
+                || notice.contains("слишком короткий") || notice.startsWith("Нет активной");
+        // Current and legacy servers may send directions already included in the form.
+        if (notice.startsWith("Вы администратор — включена 2FA.") || notice.equals("Введите пароль.")
+                || notice.equals("Введите пароль и код из приложения 2FA.")) notice = "";
+        // Keep QR available on 320×240 even when a server sends a multi-line retry hint.
+        // The original notice is restored when the user hides the QR or switches to the key.
+        int setupHeight = 169;
+        qrScale = qr.length == 0 ? 0 : Math.max(0, Math.min(140, height - 12 - setupHeight) / qr.length);
+        if (qrScale == 0 && disclosure == Disclosure.QR) disclosure = Disclosure.HIDDEN;
+        messageLines = disclosure == Disclosure.QR || notice.isBlank() ? List.of()
+                : font.split(text((error ? "!  " : "") + notice), contentWidth());
+        int messageHeight = messageLines.isEmpty() ? 0 : 5 + messageLines.size() * 11;
+        boolean second = mode.equals("REGISTER") || mode.equals("LOGIN_2FA");
+        int contentHeight = 99 + messageHeight + (second ? 39 : 0);
+        if (setup) {
+            int fixed = setupHeight + messageHeight;
+            int size = disclosure == Disclosure.QR ? qrScale * qr.length : 30;
+            contentHeight = fixed + size;
         }
-
-        if (mode.equals("SHOW_2FA")) {
-            qr = QrUtil.generate(buildOtpAuthUri(secret));
-            if (qr == null) {
-                StringWidget noQr = new StringWidget(cx - 200, top, 400, 12,
-                        Component.literal("§eQR не отобразился — введите секретный ключ вручную (Authenticator → «Ввести ключ настройки»)"), this.font);
-                addRenderableWidget(noQr);
-                top += 16;
-            }
-            top += 4;
-            int qrSize = qr != null ? Math.max(2, 140 / qr.getWidth()) * qr.getWidth() : 140;
-            qrTop = top;
-            top += qrSize + 12;
-
-            EditBox secretBox = new EditBox(this.font, cx - 150, top, 300, 20, Component.literal("Секретный ключ (запасной вариант)"));
-            secretBox.setValue(secret);
-            secretBox.setEditable(false);
-            addRenderableWidget(secretBox);
-            top += 28;
-
-            StringWidget hint = new StringWidget(cx - 200, top, 400, 12,
-                    Component.literal("§7Google Authenticator → + → Сканировать QR-код"), this.font);
-            addRenderableWidget(hint);
-            top += 14;
-
-            StringWidget hint2 = new StringWidget(cx - 200, top, 400, 12,
-                    Component.literal("§7Ключ сохраните на всякий случай! Без него вход будет невозможен."), this.font);
-            addRenderableWidget(hint2);
-            top += 20;
-
-            codeBox = new EditBox(this.font, cx - 100, top, 200, 20, Component.literal("Код из приложения (6 цифр)"));
-            codeBox.setMaxLength(6);
-            codeBox.setFilter(s -> s == null || s.matches("\\d*"));
-            addRenderableWidget(codeBox);
-            top += 30;
-
-            Button done = Button.builder(Component.literal("§aПодтвердить код"), b -> this.submit())
-                    .bounds(cx - 100, top, 200, 20).build();
-            addRenderableWidget(done);
+        panelHeight = Math.min(contentHeight, height - 12);
+        panelTop = (height - panelHeight) / 2;
+        formTop = panelTop + 27 + messageHeight;
+        if (setup) {
+            setupControls(previousCode);
             return;
         }
-
-        passwordBox = new EditBox(this.font, cx - 100, top, 200, 20, Component.literal("Пароль"));
-        passwordBox.setMaxLength(64);
-        passwordBox.setResponder(this::onPasswordChanged);
-        addRenderableWidget(passwordBox);
-        top += 28;
-
+        passwordBox = field(formTop + 12, 224, "Пароль");
+        password.bind(passwordBox);
+        int y = formTop + 39;
         if (mode.equals("REGISTER")) {
-            confirmBox = new EditBox(this.font, cx - 100, top, 200, 20, Component.literal("Повторите пароль"));
-            confirmBox.setMaxLength(64);
-            confirmBox.setResponder(this::onConfirmChanged);
-            addRenderableWidget(confirmBox);
-            top += 28;
+            confirmationBox = field(y + 12, 224, "Повторите пароль");
+            confirmation.bind(confirmationBox);
+            y += 39;
+        } else if (mode.equals("LOGIN_2FA")) {
+            code = codeField(y + 12, previousCode);
+            y += 39;
         }
-
-        if (mode.equals("LOGIN_2FA")) {
-            codeBox = new EditBox(this.font, cx - 100, top, 200, 20, Component.literal("Код из приложения (6 цифр)"));
-            codeBox.setMaxLength(6);
-            codeBox.setFilter(s -> s == null || s.matches("\\d*"));
-            addRenderableWidget(codeBox);
-            top += 28;
-        }
-
-        String label = mode.equals("REGISTER") ? "Зарегистрироваться" : "Войти";
-        Button submit = Button.builder(Component.literal("§a" + label), b -> this.submit())
-                .bounds(cx - 100, top + 4, 200, 20).build();
-        addRenderableWidget(submit);
+        submit(y, mode.equals("REGISTER") ? "Зарегистрироваться" : "Войти");
     }
 
-    private void onPasswordChanged(String v) {
-        if (updatingPassword) return;
-        if (v.length() < passwordText.length()) {
-            passwordText = passwordText.substring(0, Math.max(0, v.length()));
-        } else if (v.length() > passwordText.length()) {
-            passwordText += v.substring(passwordText.length());
-        }
-        updatingPassword = true;
-        passwordBox.setValue("•".repeat(v.length()));
-        updatingPassword = false;
+    private void toggle(Disclosure target) {
+        disclosure = disclosure == target ? Disclosure.HIDDEN : target;
+        copied = false;
+        rebuildWidgets();
     }
 
-    private void onConfirmChanged(String v) {
-        if (updatingConfirm) return;
-        if (v.length() < confirmText.length()) {
-            confirmText = confirmText.substring(0, Math.max(0, v.length()));
-        } else if (v.length() > confirmText.length()) {
-            confirmText += v.substring(confirmText.length());
+    private void setupControls(String previousCode) {
+        int w = Math.min(132, (contentWidth() - 6) / 2);
+        action(width / 2 - w - 3, formTop + 14, w,
+                disclosure == Disclosure.QR ? "Скрыть QR" : "Показать QR",
+                () -> toggle(Disclosure.QR)).active = qrScale > 0;
+        action(width / 2 + 3, formTop + 14, w,
+                disclosure == Disclosure.KEY ? "Скрыть ключ" : "Показать ключ",
+                () -> toggle(Disclosure.KEY));
+        qrTop = formTop + 42;
+        int size = disclosure == Disclosure.QR ? qrScale * qr.length : 30;
+        if (disclosure == Disclosure.KEY) {
+            action(width / 2 - 80, qrTop + 11, 160, "Скопировать ключ", () -> {
+                minecraft.keyboardHandler.setClipboard(secret);
+                copied = true;
+            });
         }
-        updatingConfirm = true;
-        confirmBox.setValue("•".repeat(v.length()));
-        updatingConfirm = false;
+        code = codeField(qrTop + size + 44, previousCode);
+        submit(qrTop + size + 69, "Подтвердить код");
     }
 
-    private void submit() {
-        String pass = passwordText;
-        String conf = confirmText;
-        String code = codeBox != null ? codeBox.getValue() : "";
-        String m = mode.equals("SHOW_2FA") ? "VERIFY_2FA" : mode;
-        PacketDistributor.sendToServer(new AuthPayloads.Submit(m, pass, conf, code));
+    private int contentWidth() {
+        return Math.min(300, width - 40);
     }
 
-    private String buildOtpAuthUri(String secret) {
-        String name = "Player";
-        try {
-            Minecraft mc = Minecraft.getInstance();
-            if (mc.getUser() != null && mc.getUser().getName() != null && !mc.getUser().getName().isBlank()) {
-                name = mc.getUser().getName();
-            }
-        } catch (Exception ignored) {
-        }
-        return "otpauth://totp/Minezone:" + name + "?secret=" + secret + "&issuer=Minezone&digits=6&period=30";
+    private static Component text(String value) {
+        return Component.literal(ChatFormatting.stripFormatting(value));
+    }
+
+    private Button action(int x, int y, int w, String label, Runnable press) {
+        return addRenderableWidget(FallbackUi.button(font, text(label), x, y, w, false, press));
+    }
+
+    private EditBox field(int y, int preferredWidth, String name) {
+        int w = Math.min(preferredWidth, contentWidth());
+        return addRenderableWidget(FallbackUi.input(font, (width - w) / 2, y, w, text(name)));
+    }
+
+    private int color(String role) {
+        return switch (role) {
+            case "error" -> FallbackUi.ERROR;
+            case "warning" -> FallbackUi.WARNING;
+            case "success" -> FallbackUi.MINT;
+            case "muted" -> 0xFFB4C7DC;
+            default -> 0xFFF0F6FF;
+        };
+    }
+
+    private void line(GuiGraphics g, int y, String line, String role) {
+        g.drawString(font, line, (width - font.width(line)) / 2, y, color(role), false);
+    }
+
+    private EditBox codeField(int y, String value) {
+        EditBox field = field(y, 224, "Код из приложения (6 цифр)");
+        field.setMaxLength(6);
+        field.setFilter(input -> input.matches("\\d*"));
+        field.setValue(value);
+        return field;
+    }
+
+    private void submit(int y, String label) {
+        int w = Math.min(contentWidth(), 224);
+        addRenderableWidget(FallbackUi.button(font, text(label), (width - w) / 2, y, w, true, () -> submit.accept(List.of(
+                password.value, confirmation.value, code == null ? "" : code.getValue()))));
     }
 
     @Override
@@ -169,23 +168,76 @@ public class AuthScreen extends Screen {
     }
 
     @Override
-    public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
-        this.renderBackground(g, mouseX, mouseY, partialTick);
-        super.render(g, mouseX, mouseY, partialTick);
-        if (qr != null) {
-            int dim = qr.getWidth();
-            int scale = Math.max(2, 140 / dim);
-            int size = scale * dim;
-            int x = this.width / 2 - size / 2;
-            int y = qrTop;
-            g.fill(x - 6, y - 6, x + size + 6, y + size + 6, 0xFFFFFFFF);
-            for (int i = 0; i < dim; i++) {
-                for (int j = 0; j < dim; j++) {
-                    if (qr.get(i, j)) {
-                        g.fill(x + i * scale, y + j * scale, x + (i + 1) * scale, y + (j + 1) * scale, 0xFF101010);
-                    }
+    public void renderBackground(GuiGraphics graphics, int mouseX, int mouseY, float delta) {
+        FallbackUi.window(graphics, font, width, height, panelTop, contentWidth() + 24, panelHeight,
+                title.getString(), error ? FallbackUi.ERROR : FallbackUi.MINT);
+        for (int i = 0; i < messageLines.size(); i++) {
+            var line = messageLines.get(i);
+            graphics.drawString(font, line, (width - font.width(line)) / 2, panelTop + 27 + i * 11,
+                    color(error ? "error" : "muted"), false);
+        }
+        if (!setup) {
+            boolean codeError = error && message.contains("код");
+            label(graphics, passwordBox, "Пароль", error && !codeError);
+            if (confirmationBox != null) label(graphics, confirmationBox, "Повторите пароль", error);
+            if (code != null) label(graphics, code, "Код из приложения (6 цифр)", codeError);
+            return;
+        }
+        line(graphics, formTop, "1. Добавьте аккаунт в приложение 2FA", "text");
+        if (disclosure == Disclosure.QR && qrScale > 0) {
+            drawQr(graphics);
+        } else if (disclosure == Disclosure.KEY) {
+            line(graphics, qrTop - 1, secret, "text");
+        } else {
+            line(graphics, qrTop + 2, "Остановите трансляцию экрана.", "warning");
+            line(graphics, qrTop + 15, "Никому не показывайте QR и ключ.", "warning");
+        }
+        int y = code.getY();
+        line(graphics, y - 35, copied ? "Ключ в буфере обмена. Очистите его" : "Сохраните ключ в безопасном месте",
+                copied ? "success" : "muted");
+        line(graphics, y - 24, copied ? "после сохранения ключа." : "для восстановления доступа.", "muted");
+        label(graphics, code, "2. Введите код из приложения (6 цифр)", error);
+    }
+
+    private void label(GuiGraphics g, EditBox box, String label, boolean invalid) {
+        g.drawString(font, label, box.getX(), box.getY() - 11, color(invalid ? "error" : "text"), false);
+        if (invalid) g.fill(box.getX() - 4, box.getY(), box.getX() - 2, box.getY() + 20, color("error"));
+    }
+
+    private void drawQr(GuiGraphics graphics) {
+        int size = qr.length * qrScale;
+        int x = (width - size) / 2;
+        graphics.fill(x - 5, qrTop - 5, x + size + 5, qrTop + size + 5, 0xFFFFFFFF);
+        for (int row = 0; row < qr.length; row++) {
+            for (int col = 0; col < qr[row].length; col++) {
+                if (qr[row][col]) {
+                    int left = x + col * qrScale;
+                    int top = qrTop + row * qrScale;
+                    graphics.fill(left, top, left + qrScale, top + qrScale, 0xFF101010);
                 }
             }
+        }
+    }
+
+    /** Keep password values out of the vanilla field's clipboard and narration. */
+    private static final class Mask {
+        private String value = "";
+        private boolean updating;
+
+        void bind(EditBox box) {
+            box.setMaxLength(64);
+            box.setValue("•".repeat(value.length()));
+            box.setResponder(newValue -> {
+                if (updating) return;
+                if (newValue.length() < value.length()) {
+                    value = value.substring(0, newValue.length());
+                } else if (newValue.length() > value.length()) {
+                    value += newValue.substring(value.length());
+                }
+                updating = true;
+                box.setValue("•".repeat(newValue.length()));
+                updating = false;
+            });
         }
     }
 }

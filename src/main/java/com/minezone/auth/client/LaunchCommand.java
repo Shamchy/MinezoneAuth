@@ -30,6 +30,13 @@ public final class LaunchCommand {
                 if (!raw.endsWith("\0")) return List.of();
                 String[] args = raw.split("\0", -1);
                 command.addAll(Arrays.asList(args).subList(1, args.length - 1));
+            } else if (System.getProperty("os.name").equalsIgnoreCase("Mac OS X")) {
+                // ProcessHandle can omit argv for long launcher commands on macOS.
+                var system = NativeLibrary.getInstance("System");
+                int count = system.getFunction("_NSGetArgc").invokePointer(new Object[0]).getInt(0);
+                if (count < 2 || count > 16384) return List.of();
+                var argv = system.getFunction("_NSGetArgv").invokePointer(new Object[0]).getPointer(0);
+                command.addAll(Arrays.asList(argv.getStringArray(0, count)).subList(1, count));
             } else {
                 command.addAll(Arrays.asList(info.arguments().orElseThrow()));
             }

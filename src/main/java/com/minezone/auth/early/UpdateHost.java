@@ -18,7 +18,8 @@ public final class UpdateHost {
     private final byte[] index;
     private final String pin;
     private final SecureRandom rng = new SecureRandom();
-    private record Grant(java.net.InetAddress address, long expires) {}
+    private record Grant(java.net.InetAddress address, long expires, UUID player, long reportedAt) {}
+    private final List<Pack.Entry> manifest;
     private final Map<String,Grant> grants = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<String, Path> objects = new HashMap<>();
 
@@ -45,6 +46,7 @@ public final class UpdateHost {
             objects.put(hash, file);
         }
         index = Pack.encode(entries);
+        manifest = List.copyOf(entries);
     }
 
     private static Channel listener;
@@ -107,8 +109,22 @@ public final class UpdateHost {
         host.grants.values().removeIf(g -> now - g.expires() >= 0);
         if (host.grants.size() >= 4096) return null;
         String ticket = LoginOffer.issueTicket(host.rng, boundPort);
-        host.grants.put(ticket,new Grant(ip.getAddress(),now + java.util.concurrent.TimeUnit.MINUTES.toNanos(30)));
+        host.grants.put(ticket,new Grant(ip.getAddress(),now + java.util.concurrent.TimeUnit.MINUTES.toNanos(30),null,0));
         return new LoginOffer(host.pin,ticket,host.index);
+    }
+
+    /** Returns false only when the reporting client is leaving to update. */
+    public static boolean acceptReport(LoginOffer offer, UUID player, String name, SyncReport report) {
+        var host = active;
+        if (host == null || offer == null || offer.index() != host.index || player == null) return true;
+        var grant = host.grants.get(offer.ticket());
+        if (grant == null || grant.player() != null || System.nanoTime() >= grant.expires()) return true;
+        long now = System.currentTimeMillis();
+        boolean clean = report == SyncReport.CLEAN;
+        if (clean) host.grants.remove(offer.ticket(),grant);
+        else host.grants.replace(offer.ticket(),grant,new Grant(grant.address(),grant.expires(),player,now));
+        if (!clean) SyncTracker.begin(player,name,report,now);
+        return clean;
     }
 
     private boolean authorized(byte[] key, java.net.SocketAddress remote) {
@@ -149,13 +165,40 @@ public final class UpdateHost {
     private final class Request extends ByteToMessageDecoder {
         private boolean used;
         @Override protected void decode(ChannelHandlerContext ctx, ByteBuf buf, List<Object> out) throws Exception {
-            if (used || buf.readableBytes() > 64) { buf.skipBytes(buf.readableBytes()); ctx.close(); return; }
+            if (used || buf.readableBytes() > 128) { buf.skipBytes(buf.readableBytes()); ctx.close(); return; }
             if (buf.readableBytes() < 64) return;
+            int start = buf.readerIndex();
+            String hash = ByteBufUtil.hexDump(buf,start+32,32);
+            int length = Pack.DETAILS.equals(hash) ? 128 : 64;
+            if (buf.readableBytes() < length) return;
+            if (buf.readableBytes() != length) { buf.skipBytes(buf.readableBytes()); ctx.close(); return; }
             used = true;
-            byte[] key = new byte[32], id = new byte[32];
-            buf.readBytes(key).readBytes(id);
+            byte[] key = new byte[32];
+            buf.readBytes(key).skipBytes(32);
             if (!authorized(key,ctx.channel().remoteAddress())) { ctx.close(); return; }
-            String hash = HexFormat.of().formatHex(id);
+            if (Pack.DETAILS.equals(hash)) {
+                var grant = grants.get(HexFormat.of().formatHex(key));
+                byte[] mask = new byte[64];
+                buf.readBytes(mask);
+                var bits = BitSet.valueOf(mask);
+                if (grant != null && grant.player() != null && bits.length() <= manifest.size()) {
+                    var files = bits.stream().mapToObj(i -> manifest.get(i).name()).toList();
+                    SyncTracker.details(grant.player(),grant.reportedAt(),files);
+                }
+                ctx.writeAndFlush(ctx.alloc().buffer(8).writeLong(0)).addListener(ChannelFutureListener.CLOSE);
+                return;
+            }
+            if (Pack.FAILURE.equals(hash)) {
+                // A failed download can only update the report bound to this login ticket.
+                String ticket = HexFormat.of().formatHex(key);
+                Grant grant = grants.get(ticket);
+                if (grant != null && grant.player() != null && grants.replace(ticket, grant,
+                        new Grant(grant.address(),grant.expires(),null,0))) {
+                    SyncTracker.failed(grant.player(),grant.reportedAt(),System.currentTimeMillis());
+                }
+                ctx.writeAndFlush(ctx.alloc().buffer(8).writeLong(0)).addListener(ChannelFutureListener.CLOSE);
+                return;
+            }
             if (Pack.INDEX.equals(hash)) {
                 ctx.writeAndFlush(ctx.alloc().buffer(8+index.length).writeLong(index.length).writeBytes(index))
                     .addListener(ChannelFutureListener.CLOSE);

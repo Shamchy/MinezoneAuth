@@ -3,7 +3,7 @@
   "minVersion": "0.8",
   "package": "com.minezone.auth.mixin",
   "compatibilityLevel": "JAVA_21",
-  "mixins": ["ServerTransportMixin", "LoginServerMixin"],
+  "mixins": ["ServerTransportMixin", "LoginServerMixin", "SyncReportMixin"],
   "client": ["QueryMixin", "LoginClientMixin"],
   "injectors": { "defaultRequire": 1 }
 }

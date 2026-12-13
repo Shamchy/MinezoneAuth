@@ -1,33 +1,31 @@
 package com.minezone.auth.client;
 
-import net.minecraft.client.Minecraft;
+import java.util.List;
 import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.Button;
-import net.minecraft.client.gui.components.StringWidget;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
+import net.minecraft.util.FormattedCharSequence;
 
-import java.util.ArrayList;
-import java.util.List;
-
-/**
- * Экран «Сервер переехал»: показывает новый адрес и инструкцию,
- * кнопка «Скопировать адрес» кладёт адрес в буфер обмена,
- * «К списку серверов» — отключает от старого сервера.
- */
-public class MigrationScreen extends Screen {
-    private static final int MAX_WIDTH = 430;
-
+/** Vanilla migration notice for clients without the account views in UI Kit. */
+final class MigrationScreen extends Screen {
     private final String address;
     private final String message;
-    private StringWidget status;
-    private int panelTop;
-    private int panelBottom;
+    private final Runnable copy;
+    private final Runnable leave;
+    private List<FormattedCharSequence> lines = List.of();
+    private int top;
+    private int messageTop;
+    private int visibleLines;
+    private int firstLine;
+    private int statusTop;
+    private boolean copied;
 
-    public MigrationScreen(String address, String message) {
+    MigrationScreen(String address, String message, Runnable copy, Runnable leave) {
         super(Component.literal("Minezone — переезд сервера"));
-        this.address = address == null ? "" : address;
-        this.message = message == null ? "" : message;
+        this.address = address;
+        this.message = message;
+        this.copy = copy;
+        this.leave = leave;
     }
 
     @Override
@@ -36,104 +34,53 @@ public class MigrationScreen extends Screen {
     }
 
     @Override
-    public boolean isPauseScreen() {
-        return true;
-    }
-
-    @Override
     protected void init() {
-        int cx = this.width / 2;
-        int top = Math.max(20, this.height / 2 - 90);
-        panelTop = top - 10;
-
-        addLine(top, "§c§lСервер переехал на новый адрес!");
-        top += 18;
-        if (!address.isEmpty()) {
-            addLine(top, "§fНовый адрес: §a" + address);
-            top += 14;
-        }
-        top += 4;
-        for (String line : wrapAll(message)) {
-            addLine(top, line);
-            top += 11;
-        }
-        top += 10;
-
-        status = new StringWidget(cx - 210, top, 420, 12,
-                Component.literal("§7Нажмите «Скопировать адрес» — и замените адрес в списке серверов."), this.font);
-        addRenderableWidget(status);
-        top += 24;
-
-        Button copy = Button.builder(Component.literal("§a📋 Скопировать адрес"), b -> {
-                    Minecraft.getInstance().keyboardHandler.setClipboard(address);
-                    status.setMessage(Component.literal("§aАдрес скопирован в буфер обмена!"));
-                })
-                .bounds(cx - 110, top, 220, 20).build();
-        addRenderableWidget(copy);
-
-        Button back = Button.builder(Component.literal("§7К списку серверов"), b -> {
-                    Minecraft mc = Minecraft.getInstance();
-                    if (mc.getConnection() != null) {
-                        mc.getConnection().getConnection().disconnect(Component.literal("Выход в список серверов"));
-                    }
-                })
-                .bounds(cx - 100, top + 26, 200, 20).build();
-        addRenderableWidget(back);
-
-        panelBottom = top + 54;
-    }
-
-    /** Центрированная строка-виджет. */
-    private void addLine(int y, String text) {
-        addRenderableWidget(new StringWidget(this.width / 2 - 210, y, 420, 11,
-                Component.literal(text), this.font));
-    }
-
-    /** Сообщение на строки: по \\n и по ширине окна. */
-    private List<String> wrapAll(String text) {
-        List<String> out = new ArrayList<>();
-        if (text == null || text.isEmpty()) {
-            return out;
-        }
-        for (String para : text.split("\\n")) {
-            out.addAll(wrap(para));
-        }
-        return out;
-    }
-
-    private List<String> wrap(String text) {
-        List<String> out = new ArrayList<>();
-        for (String word : text.split(" ")) {
-            if (out.isEmpty()) {
-                out.add(word);
-                continue;
-            }
-            String joined = out.get(out.size() - 1) + " " + word;
-            if (this.font.width(joined) <= MAX_WIDTH) {
-                out.set(out.size() - 1, joined);
-            } else {
-                out.add(word);
-            }
-        }
-        List<String> fixed = new ArrayList<>();
-        for (String line : out) {
-            while (this.font.width(line) > MAX_WIDTH && line.length() > 1) {
-                int cut = line.length();
-                while (cut > 1 && this.font.width(line.substring(0, cut)) > MAX_WIDTH) {
-                    cut--;
-                }
-                fixed.add(line.substring(0, cut));
-                line = line.substring(cut);
-            }
-            fixed.add(line);
-        }
-        return fixed;
+        int contentWidth = Math.max(1, Math.min(336, width - 40));
+        lines = message.isEmpty() ? List.of() : font.split(Component.literal(message), contentWidth);
+        int header = address.isEmpty() ? 23 : 48;
+        int fixedHeight = header + 54;
+        visibleLines = Math.clamp((height - fixedHeight - 24) / 11, 0, lines.size());
+        firstLine = Math.min(firstLine, lines.size() - visibleLines);
+        top = Math.max(12, (height - fixedHeight - visibleLines * 11) / 2);
+        messageTop = top + header;
+        statusTop = messageTop + visibleLines * 11 + 6;
+        int w = Math.min(160, (contentWidth - 8) / 2);
+        addRenderableWidget(FallbackUi.button(font, Component.literal("Скопировать адрес"),
+                width / 2 - w - 4, statusTop + 16, w, true, () -> {
+            copy.run();
+            copied = true;
+        })).active = !address.isEmpty();
+        addRenderableWidget(FallbackUi.button(font, Component.literal("К списку серверов"),
+                width / 2 + 4, statusTop + 16, w, false, leave));
     }
 
     @Override
-    public void render(GuiGraphics g, int mouseX, int mouseY, float partialTick) {
-        this.renderBackground(g, mouseX, mouseY, partialTick);
-        g.fill(this.width / 2 - 240, panelTop, this.width / 2 + 240, panelBottom, 0xD0101010);
-        super.render(g, mouseX, mouseY, partialTick);
+    public boolean mouseScrolled(double x, double y, double horizontal, double vertical) {
+        if (lines.size() > visibleLines && vertical != 0 && y >= messageTop && y < statusTop) {
+            firstLine = Math.clamp(firstLine + (vertical > 0 ? -1 : 1), 0, lines.size() - visibleLines);
+            return true;
+        }
+        return super.mouseScrolled(x, y, horizontal, vertical);
+    }
+
+    @Override
+    public void renderBackground(GuiGraphics graphics, int mouseX, int mouseY, float delta) {
+        int halfWidth = Math.min(168, (width - 40) / 2);
+        FallbackUi.window(graphics, font, width, height, top - 10, halfWidth * 2 + 24, statusTop + 56 - top,
+                "Новый адрес сервера", copied ? FallbackUi.MINT : FallbackUi.WARNING);
+        if (!address.isEmpty()) {
+            FallbackUi.recess(graphics, width / 2 - halfWidth, top + 18, 2 * halfWidth, 20, false);
+            String label = font.plainSubstrByWidth(address, halfWidth * 2 - 12);
+            if (!label.equals(address) && mouseY >= top + 18 && mouseY < top + 38)
+                setTooltipForNextRenderPass(Component.literal(address));
+            graphics.drawCenteredString(font, label, width / 2, top + 24, FallbackUi.MINT);
+        }
+        for (int i = 0; i < visibleLines; i++) {
+            var line = lines.get(firstLine + i);
+            graphics.drawString(font, line, (width - font.width(line)) / 2,
+                    messageTop + i * 11, 0xFFFFFFFF);
+        }
+        String status = copied ? "Адрес скопирован в буфер обмена." : "Замените адрес в списке серверов.";
+        graphics.drawCenteredString(font, status, width / 2, statusTop, copied ? FallbackUi.MINT : 0xFFB4C7DC);
     }
 }

@@ -18,6 +18,7 @@ import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
+import net.neoforged.fml.ModList;
 import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
@@ -34,6 +35,19 @@ import java.util.List;
  */
 @EventBusSubscriber(modid = MinezoneAuth.MODID, value = Dist.CLIENT, bus = EventBusSubscriber.Bus.GAME)
 public final class ClientRegions {
+    // Check here: loading JmOverlays itself requires JourneyMap API classes.
+    private static boolean journeyMap = ModList.get().isLoaded("journeymap");
+
+    private static void withJourneyMap(Runnable update) {
+        if (!journeyMap) return;
+        try {
+            update.run();
+        } catch (LinkageError incompatible) {
+            journeyMap = false;
+            MinezoneAuth.LOGGER.warn("JourneyMap API unavailable. Using built-in region controls.", incompatible);
+        }
+    }
+
     private static final List<AuthPayloads.RegionInfo> regions = new ArrayList<>();
     private static AuthPayloads.RegionDraft draft = null;
     /** Стены границ в мире. По умолчанию скрыты (B или /region borders on). */
@@ -56,8 +70,10 @@ public final class ClientRegions {
     public static void handleRegionList(AuthPayloads.RegionList list) {
         regions.clear();
         regions.addAll(list.regions());
-        JmOverlays.update(regions);
-        JmRegionEditor.ensure();
+        withJourneyMap(() -> {
+            JmOverlays.update(regions);
+            JmRegionEditor.ensure();
+        });
     }
 
     public static AuthPayloads.RegionDraft currentDraft() {
@@ -82,26 +98,28 @@ public final class ClientRegions {
         draft = (d.name().isEmpty() && d.points().isEmpty()) ? null : d;
         Minecraft mc = Minecraft.getInstance();
         if (draft == null) {
-            JmRegionEditor.updateDraft(null);
-            JmRegionEditor.closeIfActive();
-            if (RegionMapScreen.instance != null && mc.screen == RegionMapScreen.instance) {
+            withJourneyMap(() -> {
+                JmRegionEditor.updateDraft(null);
+                JmRegionEditor.closeIfActive();
+            });
+            if (AccountViews.isRegionMapOpen(mc)) {
                 mc.setScreen(null);
             }
             return;
         }
-        JmRegionEditor.ensure();
-        JmRegionEditor.updateDraft(draft);
-        if (RegionMapScreen.instance != null) {
-            RegionMapScreen.instance.onDraftUpdated(d);
-            return;
-        }
-        // Черновик только что создан. Без JourneyMap — наш экран-фоллбэк.
-        if (draft.points().isEmpty() && mc.screen == null && !JmOverlays.available()) {
-            mc.setScreen(new RegionMapScreen(draft, regions));
+        withJourneyMap(() -> {
+            JmRegionEditor.ensure();
+            JmRegionEditor.updateDraft(draft);
+        });
+        if (AccountViews.isRegionMapOpen(mc)) return;
+
+        // Новый черновик без JourneyMap можно открыть в редакторе UI Kit.
+        if (draft.points().isEmpty() && mc.screen == null && !journeyMap
+                && AccountViews.showRegionMap(mc, regions)) {
             return;
         }
         if (mc.player != null) {
-            String how = JmOverlays.available()
+            String how = journeyMap
                     ? "§aКлавиша J§e — карта JourneyMap: §aЛКМ§e — точка, §aПКМ§e — убрать последнюю, кнопки ✔/✖ в тулбаре карты"
                     : "§aПКМ§e — точка, §aЛКМ§e — убрать последнюю, §a/rmap§e — карта";
             mc.player.displayClientMessage(Component.literal(
@@ -121,8 +139,10 @@ public final class ClientRegions {
                     mc.player.displayClientMessage(Component.literal(
                             "§cНет активного черновика: /region create \"Название\"."), true);
                 }
-            } else {
-                mc.setScreen(new RegionMapScreen(draft, regions));
+            } else if (!AccountViews.showRegionMap(mc, regions) && mc.player != null) {
+                mc.player.displayClientMessage(Component.literal(
+                        "§eДля карты границ нужен MineZone UI Kit. §aПКМ§e — добавить точку, "
+                                + "§aЛКМ§e — убрать, §a/region done§e — завершить, §a/region cancel§e — отмена."), true);
             }
             return 1;
         }));

@@ -3,8 +3,6 @@ package com.minezone.auth.client;
 import com.minezone.auth.MinezoneAuth;
 import com.minezone.auth.early.*;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.gui.GuiGraphics;
-import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.network.chat.Component;
@@ -12,27 +10,30 @@ import net.neoforged.fml.loading.FMLPaths;
 import java.nio.file.Path;
 import java.util.List;
 
-public final class PreflightScreen extends Screen {
+/** Owns the pre-login connection and installer. Never links to the UI Kit at class load. */
+public final class UpdateSession {
+    private final Minecraft minecraft;
+    private Screen view;
     private Path pinFile;
     private String address;
     private boolean confirm;
+    private boolean reportsEnabled;
     private final Screen parent;
     private final Path mods = FMLPaths.MODSDIR.get().toAbsolutePath();
     private UpdatePeer peer;
     private List<Pack.Entry> files = List.of();
     private List<Pack.Entry> manifest = List.of();
-    private List<Pack.Entry> duplicates = List.of();
+    private List<Pack.Backup> duplicates = List.of();
     private String status = "Проверяем обновления…";
     private volatile long received;
     private long total;
-    private int page;
     private boolean busy, ready;
     private Process helper;
     private List<String> launch = List.of();
     private long restartAt;
 
-    private PreflightScreen(Screen parent) {
-        super(Component.literal("MineZone  /  Обновление сборки"));
+    private UpdateSession(Screen parent) {
+        this.minecraft = Minecraft.getInstance();
         this.parent = parent;
     }
 
@@ -40,7 +41,8 @@ public final class PreflightScreen extends Screen {
                                String server, LoginOffer offer, int transaction) {
         if (!connection.isConnected()) return;
         Screen joining = mc.screen;
-        var screen = new PreflightScreen(parent);
+        var screen = new UpdateSession(parent);
+        screen.reportsEnabled = offer.supportsReports();
         Thread.startVirtualThread(() -> {
             try {
                 var ip = (java.net.InetSocketAddress)connection.getRemoteAddress();
@@ -57,79 +59,111 @@ public final class PreflightScreen extends Screen {
                 var files = UpdatePeer.missing(screen.mods,offer.index());
                 var manifest = Pack.decode(offer.index());
                 var duplicates = ModInventory.backups(screen.mods,manifest,files,null);
-                MinezoneAuth.LOGGER.info("MineZone sync: {} managed, {} downloads, {} duplicates",
+                MinezoneAuth.LOGGER.info("MineZone sync: {} managed, {} downloads, {} duplicates known before download",
                         manifest.size(),files.size(),duplicates.size());
                 duplicates.forEach(e -> MinezoneAuth.LOGGER.info("MineZone duplicate: {}",e.name()));
                 mc.execute(() -> {
                     if (!connection.isConnected() || mc.screen != joining) return;
+                    SyncReport report = !screen.reportsEnabled ? null : !duplicates.isEmpty()
+                            ? SyncReport.DUPLICATES : files.isEmpty() ? SyncReport.CLEAN : SyncReport.UPDATE;
                     if (files.isEmpty() && duplicates.isEmpty()) {
-                        connection.send(new net.minecraft.network.protocol.login.ServerboundCustomQueryAnswerPacket(transaction,null));
+                        connection.send(new net.minecraft.network.protocol.login.ServerboundCustomQueryAnswerPacket(transaction,report));
                         return;
                     }
                     screen.files = files;
                     screen.manifest = manifest;
                     screen.duplicates = duplicates;
                     screen.total = files.stream().mapToLong(Pack.Entry::size).sum();
-                    screen.status = "Скачать: "+files.size()+" ("+(screen.total+1023)/1024+" КБ)   •   Дубликаты: "+duplicates.size();
-                    connection.disconnect(Component.literal("MineZone update"));
-                    mc.setScreen(screen);
+                    screen.status = files.isEmpty() ? "Дубликаты: "+duplicates.size()
+                            : "Скачать: "+files.size()+" ("+(screen.total+1023)/1024+" КБ) • Проверим дубликаты";
+                    screen.showAfterReport(mc, joining, connection, transaction, report, null);
                 });
             } catch (Exception ex) {
                 mc.execute(() -> {
                     if (!connection.isConnected() || mc.screen != joining) return;
-                    connection.disconnect(Component.literal("MineZone verification failed"));
-                    mc.setScreen(screen);
-                    screen.fail(ex);
+                    var report = screen.reportsEnabled ? SyncReport.FAILED : null;
+                    screen.showAfterReport(mc, joining, connection, transaction, report, ex);
                 });
             }
         });
     }
 
+    private void showAfterReport(Minecraft mc, Screen joining, net.minecraft.network.Connection connection,
+                                 int transaction, SyncReport report, Exception error) {
+        Runnable show = () -> {
+            if (mc.screen != joining) return;
+            connection.disconnect(Component.literal("MineZone update"));
+            if (error != null) fail(error);
+            else present();
+        };
+        if (report == null) show.run();
+        else connection.send(new net.minecraft.network.protocol.login.ServerboundCustomQueryAnswerPacket(transaction,report),
+                net.minecraft.network.PacketSendListener.thenRun(() -> mc.execute(show)));
+    }
+
+    private void reportFailure() {
+        if (reportsEnabled && peer != null && (!files.isEmpty() || !duplicates.isEmpty())) {
+            Thread.startVirtualThread(() -> {
+                try { peer.reportFailure(); }
+                catch (Exception ignored) { MinezoneAuth.LOGGER.debug("MineZone failure report unavailable"); }
+            });
+        }
+    }
+
     private void fail(Exception ex) {
+        reportFailure();
         MinezoneAuth.LOGGER.error("Minezone update failed",ex);
-        if (minecraft.screen != this) return;
+        if (view != null && minecraft.screen != view) return;
         busy = false;
         confirm = false;
         status = "Ошибка обновления. Подробности в latest.log";
         if (ex instanceof java.security.cert.CertificateException)
             status = "Сертификат изменился. Свяжитесь с администратором.";
-        rebuildWidgets();
+        present();
     }
 
     private void download() {
         busy = true;
         received = 0;
-        rebuildWidgets();
+        present();
         Thread.startVirtualThread(() -> {
             try {
                 var actual = peer.manifest();
                 if (!Pack.decode(actual).equals(manifest) || !UpdatePeer.missing(mods,actual).equals(files)
                         || !ModInventory.backups(mods,manifest,files,null).equals(duplicates))
                     throw new java.io.IOException("Update manifest or local files changed");
+                if (reportsEnabled && !files.isEmpty()) {
+                    var bits = new java.util.BitSet(manifest.size());
+                    for (int i=0; i<manifest.size(); i++) if (files.contains(manifest.get(i))) bits.set(i);
+                    try { peer.reportMissing(bits); }
+                    catch (Exception ignored) { MinezoneAuth.LOGGER.debug("MineZone file report unavailable"); }
+                }
                 Path stage = Installer.stage(mods,peer,manifest,files,n -> received += n);
+                var backups = Pack.decodeBackups(java.nio.file.Files.readAllBytes(stage.resolve("move")));
+                MinezoneAuth.LOGGER.info("MineZone ready: {} downloads, {} files to back up", files.size(), backups.size());
                 java.nio.file.Files.createDirectories(pinFile.getParent());
                 if (java.nio.file.Files.notExists(pinFile))
                     java.nio.file.Files.writeString(pinFile,peer.pin(),java.nio.file.StandardOpenOption.CREATE_NEW);
                 if (!java.nio.file.Files.readString(pinFile).trim().equals(peer.pin()))
                     throw new java.security.cert.CertificateException("Certificate changed");
                 minecraft.execute(() -> {
-                    if (minecraft.screen != this) return;
+                    if (view != null && minecraft.screen != view) return;
                     try {
                         helper = Installer.prepare(stage);
+                        duplicates = backups;
                         launch = LaunchCommand.current();
                         restartAt = System.nanoTime()+7_000_000_000L;
                         busy = false;
                         ready = true;
                         status = "Закрой игру для установки и запусти из лаунчера";
-                        rebuildWidgets();
+                        present();
                     } catch (Exception ex) { fail(ex); }
                 });
             } catch (Exception ex) { minecraft.execute(() -> fail(ex)); }
         });
     }
 
-    @Override public boolean shouldCloseOnEsc() { return !busy && !ready; }
-    @Override public void tick() {
+    private void tick() {
         if (!ready || launch.isEmpty() || helper == null) return;
         long remaining = restartAt - System.nanoTime();
         status = "Перезапуск после установки через "+Math.max(0,(remaining+999_999_999L)/1_000_000_000L)+" с";
@@ -139,11 +173,12 @@ public final class PreflightScreen extends Screen {
     private void finish(boolean restart) {
         if (helper == null) return;
         if (!helper.isAlive()) {
+            reportFailure();
             status = "Установщик остановился. Проверь install.log";
             ready = false;
             files = List.of();
             duplicates = List.of();
-            rebuildWidgets();
+            present();
             return;
         }
         try {
@@ -156,49 +191,47 @@ public final class PreflightScreen extends Screen {
         launch = List.of();
         minecraft.stop();
     }
-    @Override public void onClose() { if (shouldCloseOnEsc()) minecraft.setScreen(parent); }
-
-    @Override protected void init() {
-        int x = width/2, y = height/2+40;
-        if (busy) return;
-        if (confirm) {
-            addRenderableWidget(Button.builder(Component.translatable("minezoneauth.trust"),b -> {
-                confirm=false;
-                rebuildWidgets();
-            }).bounds(x-98,y,196,20).build());
-        } else if ((!files.isEmpty() || !duplicates.isEmpty()) && !ready) {
-            String action = files.isEmpty() ? "Убрать в резервную копию" : "Обновить и сохранить копии";
-            addRenderableWidget(Button.builder(Component.literal(action),b -> download()).bounds(x-98,y,196,20).build());
-            if (page > 0) addRenderableWidget(Button.builder(Component.literal("<"),b -> {page--;rebuildWidgets();}).bounds(x-124,y,20,20).build());
-            if ((page+1)*5 < files.size()+duplicates.size()) addRenderableWidget(Button.builder(Component.literal(">"),b -> {page++;rebuildWidgets();}).bounds(x+104,y,20,20).build());
-        }
-        if (ready && !launch.isEmpty()) {
-            addRenderableWidget(Button.builder(Component.literal("Перезапустить сейчас"),b -> finish(true))
-                    .bounds(x-98,y,196,20).build());
-        }
-        addRenderableWidget(Button.builder(Component.literal(ready?"Выйти без перезапуска":"Назад"),b -> {
-            if (ready) finish(false); else onClose();
-        }).bounds(x-98,y+24,196,20).build());
+    private Component statusLine() {
+        if (!busy) return Component.literal(status);
+        return Component.literal(total == 0 ? "Проверка файлов…" : "Загрузка  " + received * 100 / total + "%");
     }
 
-    @Override public void render(GuiGraphics g,int mx,int my,float delta) {
-        super.render(g,mx,my,delta);
-        int x=width/2,y=height/2;
-        g.drawCenteredString(font,title,x,y-83,0xFFCE74);
-        String progress = total==0 ? "Проверка файлов…" : "Загрузка  "+received*100/total+"%";
-        g.drawCenteredString(font,busy?progress:status,x,y-61,0xFFFFFF);
-        if (confirm) {
-            g.drawCenteredString(font,font.plainSubstrByWidth(address,width-24),x,y-41,0xFFFFFF);
-            g.drawCenteredString(font,Component.translatable("minezoneauth.verify"),x,y-22,0xFFCE74);
-            g.drawCenteredString(font,peer.pin().substring(0,32),x,y,0xBBD8F8);
-            g.drawCenteredString(font,peer.pin().substring(32),x,y+13,0xBBD8F8);
-            return;
+    private void present() {
+        var lines = new java.util.ArrayList<Component>();
+        Runnable primary = null;
+        Runnable secondary = null;
+        Component action = Component.empty();
+        Component cancel = Component.literal(ready ? "Выйти без перезапуска" : "Назад");
+        if (!busy) {
+            secondary = ready ? () -> finish(false) : () -> minecraft.setScreen(parent);
+            if (confirm) {
+                lines.add(Component.literal(address));
+                lines.add(Component.translatable("minezoneauth.verify"));
+                lines.add(Component.literal(peer.pin().substring(0,32)));
+                lines.add(Component.literal(peer.pin().substring(32)));
+                action = Component.translatable("minezoneauth.trust");
+                primary = () -> { confirm = false; present(); };
+            } else {
+                if (ready) {
+                    lines.add(Component.literal("К установке: "+files.size()+" • В резерв: "+duplicates.size()));
+                    if (!launch.isEmpty()) {
+                        action = Component.literal("Перезапустить сейчас");
+                        primary = () -> finish(true);
+                    }
+                } else if (!files.isEmpty() || !duplicates.isEmpty()) {
+                    if (!files.isEmpty()) lines.add(Component.literal("Старые версии могут вызвать ошибки при входе"));
+                    action = Component.literal(files.isEmpty() ? "Убрать в резервную копию" : "Обновить и сохранить копии");
+                    primary = this::download;
+                }
+                for (var file : files)
+                    lines.add(Component.literal((ready ? "Установить: " : "Скачать: ")+file.name()));
+                for (var file : duplicates) lines.add(Component.literal("В резерв: "+file.name()));
+            }
         }
-        for (int i=0;i<5 && page*5+i<files.size()+duplicates.size();i++) {
-            int n=page*5+i;
-            boolean backup=n>=files.size();
-            String line=backup ? "В резерв: "+duplicates.get(n-files.size()).name() : "Скачать: "+files.get(n).name();
-            g.drawCenteredString(font,font.plainSubstrByWidth(line,width-24),x,y-38+i*14,backup?0xFFCE74:0xBBD8F8);
-        }
+        var model = new UpdateViews.Model(
+                Component.literal("MineZone  /  Обновление сборки"), this::statusLine,
+                () -> busy && total > 0 ? (double)received / total : -1,
+                List.copyOf(lines), List.of(action, cancel), primary, secondary, this::tick, busy || ready);
+        UpdateViews.open(minecraft, model, screen -> view = screen);
     }
 }

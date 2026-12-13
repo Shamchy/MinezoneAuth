@@ -93,6 +93,30 @@ public class EarlySmoke {
             try {new UpdatePeer("127.0.0.1",port,pin,wrong.ticket()).check(mods);throw new AssertionError();}
             catch(java.io.IOException expected) {}
             System.out.println("PASS: login offer and IP-bound ticket");
+            var player = UUID.randomUUID();
+            var remote = new InetSocketAddress("127.0.0.1",port);
+            var attempt = UpdateHost.offer(remote);
+            if (!attempt.supportsReports() || UpdateHost.acceptReport(attempt,player,"Tester",
+                    SyncReport.UPDATE))
+                throw new AssertionError("Missing update not recorded");
+            var reporter = new UpdatePeer("127.0.0.1",port,pin,attempt.ticket());
+            reporter.reportMissing(BitSet.valueOf(new long[]{1}));
+            if (!SyncTracker.list("Tester",System.currentTimeMillis()).contains(name)
+                    || !SyncTracker.alerts(System.currentTimeMillis()).isEmpty())
+                throw new AssertionError("Wrong missing file or premature warning");
+            reporter.reportFailure();
+            if (SyncTracker.alerts(System.currentTimeMillis()).size()!=1)
+                throw new AssertionError("Download failure alert missing");
+            var retry = UpdateHost.offer(remote);
+            if (!UpdateHost.acceptReport(retry,player,"Tester",SyncReport.CLEAN))
+                throw new AssertionError("Clean login blocked");
+            if (SyncTracker.list(null,System.currentTimeMillis()).isEmpty())
+                throw new AssertionError("Login alone cleared a report before authentication");
+            SyncTracker.begin(player,"Tester",SyncReport.CLEAN,System.currentTimeMillis());
+            reporter.reportFailure();
+            if (!SyncTracker.list(null,System.currentTimeMillis()).isEmpty())
+                throw new AssertionError("Old ticket reopened resolved alert");
+            System.out.println("PASS: manifest discrepancy, TLS failure and clean recheck");
             try(var s=new Socket("127.0.0.1",port)){
                 s.setSoTimeout(2000);
                 s.getOutputStream().write(5);
@@ -131,19 +155,21 @@ public class EarlySmoke {
             Files.move(old,mods.resolve(name));
             System.out.println("PASS: standalone preload and rollback");
             Path migration=Files.createDirectories(root.resolve("migration/mods"));
-            Files.copy(Path.of(args[2]),migration.resolve("minezoneauth-1.3.5.jar"));
-            String next="minezoneauth-1.4.0.jar";
+            Files.copy(Path.of(args[2]),migration.resolve("minezoneauth-0.0.1.jar"));
+            String next=Path.of(args[1]).getFileName().toString();
             Files.copy(Path.of(args[1]),files.resolve(next));
             UpdateHost.reload(root,List.of(next));
             var update=UpdateHost.offer(new InetSocketAddress("127.0.0.1",port));
             var session=new UpdatePeer("127.0.0.1",port,update.pin(),update.ticket());
             Installer.apply(migration,Installer.stage(migration,session,session.check(migration),n->{}));
-            if (Files.exists(migration.resolve("minezoneauth-1.3.5.jar")) ||
+            if (Files.exists(migration.resolve("minezoneauth-0.0.1.jar")) ||
                 !Pack.hash(migration.resolve(next)).equals(Pack.hash(Path.of(args[1])))) throw new AssertionError();
-            System.out.println("PASS: new installer swaps real MinezoneAuth jars");
+            System.out.println("PASS: new installer replaces the previous filename with the packaged MinezoneAuth JAR");
+            if (args.length == 5) PreviousUpdater.run(root, files, port, next, Path.of(args[3]), Path.of(args[4]));
             UpdateHost.reload(root,List.of(name));
             System.out.println("PASS: passthrough, TLS, token, manifest, SHA256, backup, update, recheck, tamper");
             Path pending=Installer.stage(mods,peer,needed,n->{});
+            Files.copy(mods.resolve(name),mods.resolve("Копия!.JAR"));
             Installer.afterExit(pending);
             System.out.println("PENDING="+pending);
             server.close().sync();

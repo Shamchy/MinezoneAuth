@@ -11,9 +11,17 @@
 | Функция | Серверная часть | Клиентская часть |
 |---|---|---|
 | **Пароли и 2FA** | `AuthManager`, `CryptoUtil`, `AuthCommands` | `AuthScreen`, `QrUtil` |
-| **Автообновление клиента** | `ServerUpdates` | `client/PreflightScreen`, `early/Installer` |
+| **Автообновление клиента** | `ServerUpdates` | `client/UpdateSession`, `early/Installer` |
 
 Плюс бонусы: границы государств (`Regions`, `client/ClientRegions`), ворота переезда (`MigrationGate`, `MigrationScreen`), мирный режим мобов (`Pacify`).
+
+Начиная с 1.7.0 окна входа, регистрации, 2FA, обновления, переезда и редактора регионов реализованы в **MineZone UI Kit 1.1.0**. MinezoneAuth передаёт им состояние и обработчики. Сетевой обмен, проверка сертификата, загрузка, резервные копии и перезапуск остаются в MinezoneAuth.
+
+В MinezoneAuth 1.8.0 с UI Kit 1.2.0 поля сохраняют подписи во время ввода, а настройка 2FA сначала предупреждает о приватности. Остановите трансляцию экрана перед показом QR или ключа. Для ручной настройки нажмите «Показать ключ», сохраните его в безопасном месте и очистите буфер обмена после копирования. Если код неверен, на время повторного показа QR сообщение скрывается и возвращается при закрытии QR. В окне доверия сверьте SHA-256 с администратором перед подтверждением.
+
+Отсутствие UI Kit или старая версия его API не мешают установить комплект. Встроенные формы Minecraft обеспечивают вход, 2FA, переезд и обновление. Без UI Kit границы можно редактировать кликами в мире или через JourneyMap, если он установлен. Для собственного окна карты нужен UI Kit.
+
+Добавьте оба JAR в раздачу. Для старых клиентов сохраните доступ к игровому порту и совместимые каналы до завершения перехода. Условия для 1.3.x и проверка предыдущих версий описаны в [EARLY_UPDATES.md](EARLY_UPDATES.md).
 
 ## Структура файлов
 
@@ -33,7 +41,7 @@
 | `AuthManager` | сервер | Аккаунты, пароли, 2FA, сессии (7 дней по IP), admins/owner |
 | `CryptoUtil` | сервер | PBKDF2-хэши паролей, TOTP-коды (RFC 6238), Base32 |
 | `AuthCommands` | сервер | Команды управления аккаунтами |
-| `client/AuthScreen` | клиент | Окно входа/регистрации/2FA |
+| `client/AccountViews`, `client/AuthScreen` | клиент | Подключение окон UI Kit и резервная форма входа |
 | `client/QrUtil` | клиент | Генерация QR-кода для 2FA (ZXing) |
 
 Файлы данных (в `config/minezoneauth/` на сервере): `accounts.json` (аккаунты), `admins.txt`, `owner.txt`, `pacify.json`.
@@ -43,7 +51,7 @@
 |---|---|---|
 | `ServerUpdates` | сервер | Сканирует `config/minezoneauth/client-updates/`, шлёт манифест и чанки файлов |
 | `early/UpdatePeer` | клиент | Сверяет манифест и скачивает файлы до входа в мир |
-| `client/PreflightScreen` | клиент | Показывает обновления, прогресс и выбор перезапуска |
+| `client/UpdateSession`, `client/UpdateViews`, `client/RecoveryScreen` | клиент | Состояние загрузки и перезапуска, подключение UI Kit и автономное восстановление |
 | `early/Installer` | клиент | После закрытия игры проверяет файлы, сохраняет старые версии и устанавливает обновления |
 | `client/LegacyScripts` | клиент | При запуске убирает распознанные BAT-файлы старого обновлятора |
 
@@ -56,7 +64,7 @@
 |---|---|
 | `MigrationGate` / `client/MigrationScreen` | Ворота «сервер переехал» (экран с новым адресом) |
 | `Regions`, `RegionsCommands`, `BlueMapRegions`, `JourneyMapRegions` | Государства и границы (сервер) |
-| `client/ClientRegions`, `client/RegionMapScreen`, `client/JmOverlays`, `client/JmRegionEditor` | Границы на клиенте и редактор карты |
+| `client/ClientRegions`, `client/AccountViews`, `client/JmOverlays`, `client/JmRegionEditor` | Границы на клиенте и редактор карты |
 | `client/ClientEvents`, `client/ClientKeys` | Клиентские события и клавиши |
 | `Pacify` | Мирный режим мобов для владельца |
 | `OwnerPrivacy` | Приватность владельца (лог команд) |
