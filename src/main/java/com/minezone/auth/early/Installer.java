@@ -4,6 +4,7 @@ import java.io.*;
 import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongConsumer;
 
 public final class Installer {
@@ -65,18 +66,52 @@ public final class Installer {
     }
 
     private static ProcessBuilder readRestart() {
-        try (var in = new DataInputStream(new BufferedInputStream(System.in))) {
+        // Keep the installer's standard input handle valid through CreateProcess on Windows.
+        // The parent closes the write end of the pipe immediately after sending argv.
+        try {
+            var in = new DataInputStream(new BufferedInputStream(System.in));
             File cwd = new File(in.readUTF());
             int count = in.readInt();
             if (!cwd.isDirectory() || count < 2 || count > 16384) return null;
             List<String> args = new ArrayList<>();
             for (int i=0;i<count;i++) args.add(in.readUTF());
-            return new ProcessBuilder(args).directory(cwd)
-                    .redirectOutput(ProcessBuilder.Redirect.DISCARD)
-                    .redirectError(ProcessBuilder.Redirect.DISCARD);
+            // Use the same JDK without javaw's modal startup-error dialog.
+            Path exe = Path.of(args.getFirst());
+            Path console = exe.resolveSibling("java.exe");
+            if (File.separatorChar == '\\' && exe.getFileName().toString().equalsIgnoreCase("javaw.exe")
+                    && Files.isRegularFile(console)) args.set(0, console.toString());
+            return new ProcessBuilder(args).directory(cwd).redirectErrorStream(true);
         } catch (IOException incomplete) {
             return null;
         }
+    }
+
+    // Never log arbitrary output: even an exception message can contain session arguments.
+    private static void diagnose(Process game, AtomicReference<String> diagnostic) {
+        try (var stream = game.getInputStream()) {
+            byte[] buffer = new byte[4096];
+            String tail = "";
+            int n;
+            var markers = List.of("Could not find or load main class", "ClassNotFoundException",
+                    "NoClassDefFoundError", "UnsatisfiedLinkError", "FindException", "AccessDeniedException",
+                    "NoSuchFileException", "Unrecognized VM option", "Unrecognized option",
+                    "Could not reserve enough space", "OutOfMemoryError", "Invalid maximum heap size",
+                    "UnsupportedClassVersionError", "Error occurred during initialization of boot layer");
+            int remaining = 1024 * 1024;
+            while (remaining > 0 && (n = stream.read(buffer)) != -1) {
+                remaining -= n;
+                String s = tail + new String(buffer, 0, n, java.nio.charset.StandardCharsets.UTF_8);
+                for (String marker : markers) {
+                    if (s.contains(marker)) {
+                        diagnostic.set(marker);
+                        remaining = 0;
+                        break;
+                    }
+                }
+                tail = s.substring(Math.max(0, s.length()-64));
+            }
+            stream.transferTo(OutputStream.nullOutputStream());
+        } catch (IOException ignored) { }
     }
 
     private static void verify(Path dir, List<Pack.Entry> entries) throws IOException {
@@ -131,8 +166,16 @@ public final class Installer {
                 try {
                     Process game = restart.start();
                     System.out.println("Started game JVM, pid="+game.pid());
-                    if (game.waitFor(10,TimeUnit.SECONDS) && game.exitValue()!=0)
-                        System.err.println("Early exit "+game.exitValue()+". Start manually and check logs/latest.log.");
+                    // Keep the output reader alive so the game's console never becomes a broken pipe.
+                    var diagnostic = new AtomicReference<String>();
+                    Thread diagnostics = Thread.ofPlatform().name("Minezone restart output").daemon(false)
+                            .start(() -> diagnose(game, diagnostic));
+                    if (game.waitFor(15,TimeUnit.SECONDS)) {
+                        diagnostics.join(1000);
+                        if (game.exitValue() != 0 && diagnostic.get() != null)
+                            System.err.println("Restart diagnostic: " + diagnostic.get());
+                        System.out.println("Early exit " + game.exitValue());
+                    } else System.out.println("Game JVM still running after 15 seconds");
                 } catch (IOException | RuntimeException failure) {
                     System.err.println("Restart failed ("+failure.getClass().getSimpleName()+"). Start manually.");
                 }
