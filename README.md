@@ -1,5 +1,5 @@
 > [!IMPORTANT]
-> **MinezoneAuth переехал в [KedrikFeeD/minezone-auth](https://github.com/KedrikFeeD/minezone-auth).**
+> **MinezoneAuth переехал в [MineZone-Mods/minezone-auth](https://github.com/MineZone-Mods/minezone-auth).**
 > Актуальный код и разработка находятся в новом приватном репозитории. Для доступа обратитесь к владельцу. Здесь публикуется копия исходников после успешной сборки.
 
 # Minezone Auth
@@ -70,3 +70,4 @@
 ```
 
 В Windows используйте `gradlew.bat build jarJar`. Артефакты сборки находятся в `build/libs/`.
+
