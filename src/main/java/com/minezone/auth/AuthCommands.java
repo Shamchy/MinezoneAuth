@@ -18,7 +18,7 @@ public final class AuthCommands {
     @SubscribeEvent
     public static void register(RegisterCommandsEvent e) {
         e.getDispatcher().register(Commands.literal("mzupdate")
-                .then(Commands.literal("windows-no-xaero")
+                .then(Commands.literal("windows")
                         .then(Commands.argument("confirmation", StringArgumentType.word())
                                 .executes(ctx -> UpdateWarnings.confirm(ctx.getSource().getPlayerOrException(),
                                         StringArgumentType.getString(ctx, "confirmation"))))));

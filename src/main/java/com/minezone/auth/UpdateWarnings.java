@@ -8,6 +8,7 @@ import net.minecraft.network.protocol.game.ClientboundSetSubtitleTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTitleTextPacket;
 import net.minecraft.network.protocol.game.ClientboundSetTitlesAnimationPacket;
 import net.minecraft.server.level.ServerPlayer;
+import net.neoforged.neoforge.network.registration.NetworkRegistry;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -25,22 +26,33 @@ final class UpdateWarnings {
         private final boolean repeat;
         private final String code = java.util.UUID.randomUUID().toString();
         private boolean prompted;
-        private boolean confirmed;
+        private final boolean inline;
+        private boolean offered;
+        private boolean requestedInfo;
 
         String code() { return code; }
 
         boolean confirm(String input) {
-            if (!repeat || !prompted || confirmed || !code.equals(input)) return false;
-            confirmed = true;
+            if (!repeat || !prompted || offered || !code.equals(input)) return false;
+            offered = true;
             return true;
         }
 
-        boolean confirmed() { return confirmed; }
+        boolean acknowledgeInfoRequest() {
+            if (!offered || !inline) return false;
+            requestedInfo = true;
+            return true;
+        }
 
-        Schedule(boolean repeat) { this.repeat = repeat; }
+        boolean canRequestFile() { return offered && (!inline || requestedInfo); }
+
+        Schedule(boolean repeat, boolean inline) {
+            this.repeat = repeat;
+            this.inline = repeat && inline;
+        }
 
         Notice poll(boolean authorized) {
-            if (!authorized || confirmed || finished()) return Notice.NONE;
+            if (!authorized || offered || finished()) return Notice.NONE;
             seconds++;
             // Without a current Auth download even an up-to-date client may have no report.
             if (!repeat) return seconds == 10 ? Notice.CHAT : Notice.NONE;
@@ -57,7 +69,11 @@ final class UpdateWarnings {
     }
 
     static void watch(ServerPlayer player, boolean repeat) {
-        pending.put(player.connection.getConnection(), new Schedule(repeat));
+        // Never open the 1.3.x screen uninvited: it only offers Download or Quit.
+        // On clients with both channels, show the warning in the screen as well.
+        boolean inline = repeat && NetworkRegistry.hasChannel(player.connection, AuthPayloads.InfoList.TYPE.id())
+                && NetworkRegistry.hasChannel(player.connection, AuthPayloads.InfoRequest.TYPE.id());
+        pending.put(player.connection.getConnection(), new Schedule(repeat, inline));
     }
 
     private static Schedule eligible(ServerPlayer player) {
@@ -66,9 +82,14 @@ final class UpdateWarnings {
         return pending.get(player.connection.getConnection());
     }
 
-    static boolean confirmed(ServerPlayer player) {
+    static boolean acknowledgeInfoRequest(ServerPlayer player) {
         var schedule = eligible(player);
-        return schedule != null && schedule.confirmed();
+        return schedule != null && schedule.acknowledgeInfoRequest();
+    }
+
+    static boolean canRequestFile(ServerPlayer player) {
+        var schedule = eligible(player);
+        return schedule != null && schedule.canRequestFile();
     }
 
     static int confirm(ServerPlayer player, String code) {
@@ -78,8 +99,8 @@ final class UpdateWarnings {
             return 0;
         }
         player.sendSystemMessage(Component.literal(
-                "§aНажми «Скачать». Если окно не открылось, нажми U. После загрузки закрой игру и зайди снова."));
-        ServerUpdates.offerUpgrade(player);
+                "§aНажми «Скачать и перезапустить». Если окна нет, нажми U. После перезапуска зайди снова."));
+        ServerUpdates.offerUpgrade(player, schedule.inline);
         return 1;
     }
 
@@ -99,7 +120,7 @@ final class UpdateWarnings {
             // Six seconds on screen leave one second before the chat message.
             player.connection.send(new ClientboundSetTitlesAnimationPacket(10, 90, 20));
             player.connection.send(new ClientboundSetSubtitleTextPacket(
-                    Component.literal("§eСтарый клиент? Открой чат")));
+                    Component.literal("§eОткрой чат для обновления")));
             player.connection.send(new ClientboundSetTitleTextPacket(
                     Component.literal("§6§lОбновление MineZone")));
         } else if (notice == Notice.CHAT) {
@@ -109,14 +130,13 @@ final class UpdateWarnings {
                 return;
             }
             player.sendSystemMessage(Component.literal(
-                    "§6§l[MineZone] §fMinezoneAuth 1.3.6 и ниже на Windows? Обновись перед игрой.\n"
-                    + "§cBAT без копии удаляет JAR Xaero World Map, Minimap и Lib, старые minezoneauth-*.jar и mods/.updates. "
-                    + "Если есть Xaero, своя сборка или сомнения, не подтверждай.\n"
-                    + "§fНажми на строку ниже и Enter. Затем выбери «Скачать». Если окна нет, нажми U.\n")
-                    .append(Component.literal("[У меня Windows и нет модов Xaero. Обновить]")
+                    "§6§l[MineZone] §fОбновление для Windows • Переходим на JourneyMap.\n"
+                    + "§cБез резервной копии удалятся JAR Xaero World Map, Minimap и Lib, старые minezoneauth-*.jar и mods/.updates.\n"
+                    + "§fВ окне выбери «Скачать и перезапустить» или «Выйти из игры».\n")
+                    .append(Component.literal("[Открыть обновление MineZone]")
                             .withStyle(style -> style.withColor(ChatFormatting.GREEN).withUnderlined(true)
-                                    .withClickEvent(new ClickEvent(ClickEvent.Action.SUGGEST_COMMAND,
-                                            "/mzupdate windows-no-xaero " + schedule.code())))));
+                                    .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND,
+                                            "/mzupdate windows " + schedule.code())))));
         } else {
             player.displayClientMessage(Component.literal(
                     "§eMinezoneAuth 1.3.6 и ниже • Инструкция в чате"), true);

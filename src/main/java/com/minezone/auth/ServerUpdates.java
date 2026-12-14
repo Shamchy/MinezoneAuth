@@ -4,6 +4,7 @@ import com.minezone.auth.early.ServerManifest;
 import com.minezone.auth.early.Setup;
 import com.minezone.auth.early.UpdateHost;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.network.protocol.common.custom.CustomPacketPayload;
 import net.neoforged.fml.ModList;
 import net.neoforged.fml.loading.FMLEnvironment;
 import net.neoforged.fml.loading.FMLPaths;
@@ -93,30 +94,42 @@ public final class ServerUpdates {
         return null;
     }
 
-    static AuthPayloads.FileList legacyManifest(String version, Upgrade offer, boolean confirmed) {
+    static AuthPayloads.FileList legacyManifest(String version, Upgrade offer, boolean offered) {
         return new AuthPayloads.FileList(version,
-                confirmed && offer != null ? List.of(offer.entry()) : List.of());
+                offered && offer != null ? List.of(offer.entry()) : List.of());
     }
 
     public static void sendManifest(ServerPlayer player) {
-        // Clear pending downloads on login. A player must opt in on this connection first.
+        // Clear pending downloads on login. Never open the updater over the login screen.
         PacketDistributor.sendToPlayer(player, legacyManifest(serverVersion(), upgrade, false));
     }
 
-    static void offerUpgrade(ServerPlayer player) {
-        PacketDistributor.sendToPlayer(player, legacyManifest(serverVersion(), upgrade, UpdateWarnings.confirmed(player)));
+    static AuthPayloads.InfoList upgradeWarning(Upgrade offer) {
+        return new AuthPayloads.InfoList(List.of(new AuthPayloads.InfoEntry(offer.entry().name(),
+                "Только Windows • Моды Xaero удалятся без копии",
+                "Также удалятся старые minezoneauth-*.jar и mods/.updates.")));
+    }
+
+    static List<CustomPacketPayload> upgradeOffer(String version, Upgrade offer, boolean inline) {
+        if (offer == null) return List.of();
+        var manifest = legacyManifest(version, offer, true);
+        // 1.3.5/6 enable Download immediately when the manifest arrives. Seed the
+        // description cache first, before the client can open its blocking screen.
+        return inline ? List.of(upgradeWarning(offer), manifest) : List.of(manifest);
+    }
+
+    static void offerUpgrade(ServerPlayer player, boolean inline) {
+        for (var packet : upgradeOffer(serverVersion(), upgrade, inline))
+            PacketDistributor.sendToPlayer(player, packet);
     }
 
     public static void sendInfo(ServerPlayer player) {
-        var entries = upgrade != null && UpdateWarnings.confirmed(player)
-                ? List.of(new AuthPayloads.InfoEntry(upgrade.entry().name(), "MinezoneAuth",
-                        "Обновление для Windows. После перезапуска зайди снова для проверки остальных модов."))
-                : List.<AuthPayloads.InfoEntry>of();
-        PacketDistributor.sendToPlayer(player, new AuthPayloads.InfoList(entries));
+        if (upgrade != null && UpdateWarnings.acknowledgeInfoRequest(player))
+            PacketDistributor.sendToPlayer(player, upgradeWarning(upgrade));
     }
 
     public static void handleRequest(ServerPlayer player, String name) {
-        if (upgrade == null || !upgrade.entry().name().equals(name) || !UpdateWarnings.confirmed(player)) {
+        if (upgrade == null || !upgrade.entry().name().equals(name) || !UpdateWarnings.canRequestFile(player)) {
             PacketDistributor.sendToPlayer(player, new AuthPayloads.FileDone(name, false,
                     "Обновление недоступно. Проверь личное сообщение MineZone в чате."));
             return;
