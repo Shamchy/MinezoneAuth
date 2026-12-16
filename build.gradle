@@ -114,6 +114,9 @@ dependencies {
     testImplementation 'net.java.dev.jna:jna-platform:5.14.0'
     implementation 'com.google.zxing:core:3.5.3'
     jarJar 'com.google.zxing:core:3.5.3'
+    // NeoForge supplies SLF4J. Never package another logging backend.
+    implementation('org.xerial:sqlite-jdbc:3.49.1.0') { transitive = false }
+    jarJar('org.xerial:sqlite-jdbc:3.49.1.0') { transitive = false }
 
     // API сторонних карт — только для компиляции, сами моды опциональны:
     // JourneyMap (осталось от старых версий, не используется), Xaero's World Map
@@ -213,7 +216,7 @@ tasks.register('projectZip', Zip) {
     from(layout.projectDirectory) {
         include 'src/**', 'gradle/**', 'gradlew', 'gradlew.bat', '*.gradle', 'gradle.properties',
                 'libs/*.jar', '*.md', 'TEMPLATE_LICENSE.txt', '.github/workflows/*.yml',
-                'tools/deploy/*.py', '.gitignore', '.gitattributes'
+                'tools/deploy/*.py', 'tools/export_sqlite.py', '.gitignore', '.gitattributes'
     }
 }
 
@@ -238,3 +241,14 @@ tasks.register('restartProbe', JavaExec) {
     mainClass = 'RestartProbe'
 }
 check.dependsOn tasks.named('restartProbe')
+
+// Optional historical regression. The released client is supplied locally, never bundled.
+tasks.register('legacyExitProbe', JavaExec) {
+    dependsOn 'testClasses', 'jarJar'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'LegacyExitProbe'
+    doFirst {
+        args file(providers.gradleProperty('legacy152Jar').get()).absolutePath,
+                tasks.named('jarJar').get().archiveFile.get().asFile.absolutePath
+    }
+}

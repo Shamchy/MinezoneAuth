@@ -5,6 +5,20 @@ import static com.minezone.auth.UpdateWarnings.Notice.*;
 import static org.junit.Assert.*;
 
 public class UpdateWarningsTest {
+    @Test public void onlyPendingLegacyUpgradesSkipMapDependentPackets() {
+        assertFalse(UpdateWarnings.awaitingUpgrade((UpdateWarnings.Schedule) null));
+        assertFalse(UpdateWarnings.awaitingUpgrade(new UpdateWarnings.Schedule(false, false)));
+        for (boolean inline : new boolean[]{true, false}) {
+            var pending = new UpdateWarnings.Schedule(true, inline);
+            assertTrue(UpdateWarnings.awaitingUpgrade(pending));
+            for (int tick = 0; tick < 10; tick++) pending.poll(true);
+            assertTrue(pending.confirm(pending.code()));
+            assertTrue(UpdateWarnings.awaitingUpgrade(pending));
+        }
+        assertTrue(UpdateWarnings.instructions(false).contains("«Позже»"));
+        assertTrue(UpdateWarnings.instructions(true).contains("Скачать и перезапустить"));
+    }
+
     @Test public void inlineWarningNeedsAnAuthorizedOfferAndAClientInfoRequest() {
         var schedule = new UpdateWarnings.Schedule(true, true);
         assertFalse(schedule.acknowledgeInfoRequest());

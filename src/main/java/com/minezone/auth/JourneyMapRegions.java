@@ -22,7 +22,7 @@ import java.util.Set;
  * Клиенты без JourneyMap просто не увидят границ на карте — остальное работает.
  */
 public final class JourneyMapRegions {
-    private static final String GROUP = "minezone_regions";
+    public static final String GROUP = "minezone_regions";
     private static boolean warned = false;
 
     private JourneyMapRegions() {

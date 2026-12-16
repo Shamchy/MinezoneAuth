@@ -153,4 +153,68 @@ public class InventoryTest {
         assertTrue(Files.exists(old));
         assertTrue(Files.exists(current));
     }
+
+    @Test public void removesOnlyApprovedMapJarsWithoutDownloadsOrManifest() throws Exception {
+        var journey = jar("renamed.jar", "journeymap");
+        var world = jar("worldmap.jar", "xaeroworldmap");
+        var minimap = jar("minimap.jar", "xaerominimap");
+        var misleading = jar("journeymap.jar", "privateaddon");
+        var mixed = jar("mixed.jar", "journeymap", "privateaddon");
+        var data = Files.createDirectory(mods.getParent().resolve("journeymap"));
+        var ids = Set.of("journeymap", "xaeroworldmap", "xaerominimap");
+        var removals = ModInventory.mapRemovals(mods, ids);
+        assertEquals(Set.of(backupOf(journey), backupOf(world), backupOf(minimap)), Set.copyOf(removals));
+        var stage = Installer.stage(mods,null,List.of(),List.of(),n -> fail(),removals);
+        Installer.apply(mods,stage);
+        for (var map : List.of(journey,world,minimap)) {
+            assertFalse(Files.exists(map));
+            assertTrue(Files.exists(stage.resolve("backup").resolve(map.getFileName())));
+        }
+        for (var kept : List.of(current,misleading,mixed,data)) assertTrue(Files.exists(kept));
+        assertEquals(List.of(),ModInventory.mapRemovals(mods,ids));
+        assertThrows(IllegalArgumentException.class, () -> ModInventory.mapRemovals(mods,Set.of("privateaddon")));
+    }
+
+    @Test public void rejectsUnapprovedCopiesCreatedAfterConfirmation() throws Exception {
+        var map = jar("journey.jar", "journeymap");
+        var removals = ModInventory.mapRemovals(mods,Set.of("journeymap"));
+        var stage = Installer.stage(mods,null,manifest,List.of(),n -> fail(),removals);
+        var late = jar("new.jar", "journeymap");
+        assertThrows(IOException.class, () -> Installer.apply(mods,stage));
+        assertTrue(Files.exists(map));
+        assertTrue(Files.exists(late));
+        assertFalse(Files.exists(stage.resolve("backup")));
+    }
+
+    @Test public void rejectsRemovalWhenMapRemainsRequiredByAnotherMod() throws Exception {
+        var map = jar("journey.jar", "journeymap");
+        var removals = ModInventory.mapRemovals(mods,Set.of("journeymap"));
+        var stage = Installer.stage(mods,null,manifest,List.of(),n -> fail(),removals);
+        var dependent = mods.resolve("dependent.jar");
+        try (var zip = new ZipOutputStream(Files.newOutputStream(dependent))) {
+            zip.putNextEntry(new ZipEntry("META-INF/neoforge.mods.toml"));
+            zip.write("""
+                    [[mods]]
+                    modId="dependent"
+                    version="1.0"
+                    [[dependencies.dependent]]
+                    modId="journeymap"
+                    type="required"
+                    side="CLIENT"
+                    """.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        }
+        assertThrows(IOException.class, () -> Installer.apply(mods,stage));
+        assertThrows(IOException.class, () -> Installer.stage(mods,null,manifest,List.of(),n -> fail(),removals));
+        assertTrue(Files.exists(dependent));
+        assertTrue(Files.exists(map));
+        assertFalse(Files.exists(stage.resolve("backup")));
+    }
+
+    @Test public void rejectsMapRemovalThatConflictsWithRetainedManifest() throws Exception {
+        var map = jar("journey.jar", "journeymap");
+        var removals = ModInventory.mapRemovals(mods,Set.of("journeymap"));
+        assertThrows(IOException.class,
+                () -> Installer.stage(mods,null,List.of(snapshot(map)),List.of(),n -> fail(),removals));
+        assertTrue(Files.exists(map));
+    }
 }

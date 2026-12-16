@@ -15,15 +15,16 @@ public final class UpdateHost {
     private static volatile UpdateHost active;
     private final SslContext ssl;
     private final byte[] token;
-    private final byte[] index;
+    private final UpdateCatalog catalog;
     private final String pin;
     private final SecureRandom rng = new SecureRandom();
-    private record Grant(java.net.InetAddress address, long expires, UUID player, long reportedAt) {}
-    private final List<Pack.Entry> manifest;
+    // Before SyncReport existed the client disconnected before downloading. Keep that
+    // identity separate from a reported attempt, which alone may submit details/errors.
+    private record LegacyLogin(UUID id, String name, long issued) {}
+    private record Grant(java.net.InetAddress address, long expires, UUID player, long reportedAt, UpdateCatalog.Snapshot snapshot, LegacyLogin legacy) {}
     private final Map<String,Grant> grants = new java.util.concurrent.ConcurrentHashMap<>();
-    private final Map<String, Path> objects = new HashMap<>();
 
-    private UpdateHost(Path config, List<String> names) throws Exception {
+    private UpdateHost(Path config, List<String> names, CatalogListener listener) throws Exception {
         Properties p = new Properties();
         try (var in = Files.newInputStream(config.resolve("host.properties"))) { p.load(in); }
         token = HexFormat.of().parseHex(p.getProperty("token"));
@@ -36,17 +37,27 @@ public final class UpdateHost {
         pin = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
             .digest(keys.getCertificate("mz").getEncoded()));
         ssl = SslContextBuilder.forServer(km).sslProvider(SslProvider.JDK).protocols("TLSv1.3").build();
-        var entries = new ArrayList<Pack.Entry>();
-        for (String name : names) {
-            if (!name.endsWith(".jar")) continue;
-            if (!Pack.safe(name)) throw new IllegalArgumentException("Unsupported jar name: " + name);
-            Path file = config.resolve("client-updates").resolve(name);
-            String hash = Pack.hash(file);
-            entries.add(new Pack.Entry(name, Files.size(file), hash));
-            objects.put(hash, file);
+        catalog = new UpdateCatalog(config, names, snapshot -> {
+            if (active == this) listener.changed(snapshot.directory(), snapshot.names());
+        });
+    }
+
+    @FunctionalInterface
+    public interface CatalogListener {
+        void changed(Path directory, List<String> names);
+    }
+
+    private Set<Path> pinnedRoots() {
+        synchronized (UpdateHost.class) {
+            var pinned = new HashSet<Path>();
+            grants.values().forEach(g -> pinned.add(g.snapshot().root()));
+            return pinned;
         }
-        index = Pack.encode(entries);
-        manifest = List.copyOf(entries);
+    }
+
+    private void expire() {
+        long now = System.nanoTime();
+        grants.values().removeIf(g -> now - g.expires() >= 0);
     }
 
     private static Channel listener;
@@ -54,9 +65,16 @@ public final class UpdateHost {
     private static volatile int boundPort;
 
     public static synchronized void reload(Path config, List<String> names) throws Exception {
+        reload(config, names, (dir, selected) -> {});
+    }
+
+    public static void watch(Path config, CatalogListener changed) throws Exception {
+        reload(config, null, changed);
+    }
+
+    private static synchronized void reload(Path config, List<String> names, CatalogListener changed) throws Exception {
         Path properties = config.resolve("host.properties");
         if (!Files.exists(properties)) { stop(); return; }
-        var next = new UpdateHost(config, names);
         Properties settings = new Properties();
         Path portFile = config.resolve("update-port.properties");
         if (Files.exists(portFile)) {
@@ -64,6 +82,7 @@ public final class UpdateHost {
         }
         int port = Integer.parseInt(settings.getProperty("UpdateModpackPort", "0").trim());
         if (port < 0 || port > 65535) throw new IllegalArgumentException("Invalid UpdateModpackPort");
+        var next = new UpdateHost(config, names, changed);
         if (port != boundPort) {
             stop();
             if (port != 0) {
@@ -80,14 +99,21 @@ public final class UpdateHost {
                             }
                         }).bind(port).syncUninterruptibly().channel();
                     boundPort = port;
-                } catch (Exception ex) { stop(); throw ex; }
+                } catch (Exception ex) { next.catalog.close(); stop(); throw ex; }
             }
         }
+        var previous = active;
         active = next;
+        if (previous != null) previous.catalog.close();
+        var initial = next.catalog.current();
+        if (initial != null) changed.changed(initial.directory(), initial.names());
+        next.catalog.start(next::expire, next::pinnedRoots);
     }
 
     public static synchronized void stop() {
+        var previous = active;
         active = null;
+        if (previous != null) previous.catalog.close();
         boundPort = 0;
         if (listener != null) listener.close().syncUninterruptibly();
         // On Linux the selector may retain the listening descriptor until deregistration.
@@ -102,37 +128,52 @@ public final class UpdateHost {
 
     public static String fingerprint() { return active == null ? null : active.pin; }
 
+    public record LoginOffers(LoginOffer required, OptionalOffer optional) {}
+
     public static LoginOffer offer(java.net.SocketAddress remote) {
+        var offers = loginOffers(remote);
+        return offers == null ? null : offers.required();
+    }
+
+    public static LoginOffers loginOffers(java.net.SocketAddress remote) {
+        return loginOffers(remote, null, null);
+    }
+
+    public static synchronized LoginOffers loginOffers(java.net.SocketAddress remote, UUID id, String name) {
         var host = active;
         if (host == null || !(remote instanceof java.net.InetSocketAddress ip)) return null;
         long now = System.nanoTime();
         host.grants.values().removeIf(g -> now - g.expires() >= 0);
         if (host.grants.size() >= 4096) return null;
         String ticket = LoginOffer.issueTicket(host.rng, boundPort);
-        host.grants.put(ticket,new Grant(ip.getAddress(),now + java.util.concurrent.TimeUnit.MINUTES.toNanos(30),null,0));
-        return new LoginOffer(host.pin,ticket,host.index);
+        var snapshot = host.catalog.current();
+        if (snapshot == null) return null;
+        var legacy = id == null ? null : new LegacyLogin(id, name, System.currentTimeMillis());
+        host.grants.put(ticket,new Grant(ip.getAddress(),now + java.util.concurrent.TimeUnit.MINUTES.toNanos(30),null,0,snapshot,legacy));
+        var required = new LoginOffer(host.pin,ticket,snapshot.index());
+        return new LoginOffers(required, snapshot.optional());
     }
 
     /** Returns false only when the reporting client is leaving to update. */
     public static boolean acceptReport(LoginOffer offer, UUID player, String name, SyncReport report) {
         var host = active;
-        if (host == null || offer == null || offer.index() != host.index || player == null) return true;
+        if (host == null || offer == null || player == null) return true;
         var grant = host.grants.get(offer.ticket());
-        if (grant == null || grant.player() != null || System.nanoTime() >= grant.expires()) return true;
+        if (grant == null || grant.snapshot().index() != offer.index() || grant.player() != null || System.nanoTime() >= grant.expires()) return true;
         long now = System.currentTimeMillis();
         boolean clean = report == SyncReport.CLEAN;
         if (clean) host.grants.remove(offer.ticket(),grant);
-        else host.grants.replace(offer.ticket(),grant,new Grant(grant.address(),grant.expires(),player,now));
+        else host.grants.replace(offer.ticket(),grant,new Grant(grant.address(),grant.expires(),player,now,grant.snapshot(),null));
         if (!clean) SyncTracker.begin(player,name,report,now);
         return clean;
     }
 
-    private boolean authorized(byte[] key, java.net.SocketAddress remote) {
-        if (active != this) return false;
-        if (MessageDigest.isEqual(token,key)) return true;
+    private UpdateCatalog.Snapshot authorized(byte[] key, java.net.SocketAddress remote) {
+        if (active != this) return null;
+        if (MessageDigest.isEqual(token,key)) return catalog.current();
         Grant grant = grants.get(HexFormat.of().formatHex(key));
         return grant != null && System.nanoTime()-grant.expires()<0 &&
-            remote instanceof java.net.InetSocketAddress ip && ip.getAddress().equals(grant.address());
+            remote instanceof java.net.InetSocketAddress ip && ip.getAddress().equals(grant.address()) ? grant.snapshot() : null;
     }
 
     public static void attach(ChannelPipeline pipeline) {
@@ -175,12 +216,14 @@ public final class UpdateHost {
             used = true;
             byte[] key = new byte[32];
             buf.readBytes(key).skipBytes(32);
-            if (!authorized(key,ctx.channel().remoteAddress())) { ctx.close(); return; }
+            var snapshot = authorized(key,ctx.channel().remoteAddress());
+            if (snapshot == null) { ctx.close(); return; }
             if (Pack.DETAILS.equals(hash)) {
                 var grant = grants.get(HexFormat.of().formatHex(key));
                 byte[] mask = new byte[64];
                 buf.readBytes(mask);
                 var bits = BitSet.valueOf(mask);
+                var manifest = snapshot.manifest();
                 if (grant != null && grant.player() != null && bits.length() <= manifest.size()) {
                     var files = bits.stream().mapToObj(i -> manifest.get(i).name()).toList();
                     SyncTracker.details(grant.player(),grant.reportedAt(),files);
@@ -193,23 +236,37 @@ public final class UpdateHost {
                 String ticket = HexFormat.of().formatHex(key);
                 Grant grant = grants.get(ticket);
                 if (grant != null && grant.player() != null && grants.replace(ticket, grant,
-                        new Grant(grant.address(),grant.expires(),null,0))) {
+                        new Grant(grant.address(),grant.expires(),null,0,grant.snapshot(),null))) {
                     SyncTracker.failed(grant.player(),grant.reportedAt(),System.currentTimeMillis());
                 }
                 ctx.writeAndFlush(ctx.alloc().buffer(8).writeLong(0)).addListener(ChannelFutureListener.CLOSE);
                 return;
             }
-            if (Pack.INDEX.equals(hash)) {
-                ctx.writeAndFlush(ctx.alloc().buffer(8+index.length).writeLong(index.length).writeBytes(index))
+            if (Pack.INDEX.equals(hash) || Pack.OPTIONAL_INDEX.equals(hash)) {
+                byte[] data = Pack.INDEX.equals(hash) ? snapshot.index() : snapshot.optionalIndex();
+                ctx.writeAndFlush(ctx.alloc().buffer(8+data.length).writeLong(data.length).writeBytes(data))
                     .addListener(ChannelFutureListener.CLOSE);
                 return;
             }
-            Path file = objects.get(hash);
+            Path file = snapshot.objects().get(hash);
             if (file == null) { ctx.close(); return; }
             var channel = FileChannel.open(file, StandardOpenOption.READ, LinkOption.NOFOLLOW_LINKS);
             ctx.channel().closeFuture().addListener(f -> channel.close());
             ctx.write(ctx.alloc().buffer(8).writeLong(channel.size()));
-            ctx.writeAndFlush(new ChunkedNioFile(channel)).addListener(ChannelFutureListener.CLOSE);
+            String ticket = HexFormat.of().formatHex(key);
+            var grant = grants.get(ticket);
+            var transfer = ctx.writeAndFlush(new ChunkedNioFile(channel));
+            if (grant != null && grant.legacy() != null) {
+                transfer.addListener(done -> {
+                    if (!done.isSuccess() || active != UpdateHost.this || grants.get(ticket) != grant
+                            || System.nanoTime() >= grant.expires()) return;
+                    var login = grant.legacy();
+                    var names = snapshot.manifest().stream().filter(entry -> entry.hash().equals(hash))
+                            .map(Pack.Entry::name).toList();
+                    SyncTracker.downloaded(login.id(), login.name(), login.issued(), System.currentTimeMillis(), names);
+                });
+            }
+            transfer.addListener(ChannelFutureListener.CLOSE);
         }
         @Override public void exceptionCaught(ChannelHandlerContext ctx, Throwable t) { ctx.close(); }
     }

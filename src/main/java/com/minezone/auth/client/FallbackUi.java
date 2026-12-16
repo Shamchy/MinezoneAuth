@@ -94,7 +94,8 @@ final class FallbackUi {
                 int dark = bright ? (hot ? 0xFF69FBD1 : MINT) : hot ? 0xFF293F54 : 0xFF213349;
                 plate(g, left + 1, top + 1, w - 2, 17, active ? light : 0xFF192A3C, active ? dark : 0xFF152437);
                 int ink = !active ? 0xFF8EA5BB : bright ? 0xFF062C2A : TEXT;
-                g.drawString(font, label, left + (w - font.width(label)) / 2, top + 5, ink, false);
+                Component displayedLabel = getMessage();
+                g.drawString(font, displayedLabel, left + (w - font.width(displayedLabel)) / 2, top + 5, ink, false);
             }
         };
     }

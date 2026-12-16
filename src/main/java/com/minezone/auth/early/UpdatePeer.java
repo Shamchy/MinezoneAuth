@@ -36,6 +36,12 @@ public record UpdatePeer(String host, int port, String pin, String token) {
     }
 
     private void get(String id, long expected, OutputStream target, LongConsumer progress) throws Exception {
+        get(id, expected, target, progress, null, null);
+    }
+
+    private void get(String id, long expected, OutputStream target, LongConsumer progress, String fileName,
+                     DownloadJournal journal)
+            throws Exception {
         try (var socket = new Socket()) {
             socket.connect(new InetSocketAddress(host, port), 6000);
             socket.setSoTimeout(15000);
@@ -46,13 +52,25 @@ public record UpdatePeer(String host, int port, String pin, String token) {
                 tls.startHandshake();
                 tls.getOutputStream().write(HexFormat.of().parseHex(token + id));
                 var in = new DataInputStream(tls.getInputStream());
-                long left = in.readLong();
-                if (expected < 0 ? left < 4 || left > Pack.MAX_INDEX : left != expected)
-                    throw new IOException("Unexpected response size");
-                byte[] buffer = new byte[65536];
+                long left;
+                try {
+                    left = in.readLong();
+                } catch (EOFException cause) {
+                    throw new IncompleteResponseException(fileName, "Connection closed before the response header", cause);
+                }
+                if (expected < 0 ? left < 4 || left > Pack.MAX_INDEX : left != expected) {
+                    String file = fileName == null ? "" : " for " + fileName;
+                    throw new IOException("Unexpected response size" + file + ": " + left);
+                }
+                byte[] buffer = new byte[DownloadJournal.BLOCK];
                 while (left > 0) {
-                    int n = in.read(buffer, 0, (int)Math.min(buffer.length,left));
-                    if (n < 0) throw new EOFException();
+                    int wanted = (int)Math.min(buffer.length, left);
+                    int n = journal == null ? in.read(buffer, 0, wanted) : in.readNBytes(buffer, 0, wanted);
+                    if (n < 0 || (journal != null && n != wanted)) {
+                        throw new IncompleteResponseException(fileName,
+                                "Connection closed with " + (left - Math.max(n, 0)) + " response bytes still expected", null);
+                    }
+                    if (journal != null) journal.record(buffer, n);
                     target.write(buffer,0,n);
                     left -= n;
                     progress.accept(n);
@@ -77,6 +95,12 @@ public record UpdatePeer(String host, int port, String pin, String token) {
         return index.toByteArray();
     }
 
+    public byte[] optionalManifest() throws Exception {
+        var index = new ByteArrayOutputStream();
+        get(Pack.OPTIONAL_INDEX,-1,index,n -> {});
+        return index.toByteArray();
+    }
+
     public List<Pack.Entry> check(Path mods) throws Exception {
         return missing(mods,manifest());
     }
@@ -92,13 +116,30 @@ public record UpdatePeer(String host, int port, String pin, String token) {
     }
 
     public void download(Pack.Entry e, Path stage, LongConsumer progress) throws Exception {
-        Path file = stage.resolve(e.name());
+        download(e, stage, progress, null);
+    }
+
+    void download(Pack.Entry e, Path stage, LongConsumer progress, DownloadJournal journal) throws Exception {
+        Path file = stage.resolve(journal == null ? e.name() : e.name() + ".part");
         try (var out = Files.newOutputStream(file,StandardOpenOption.CREATE_NEW)) {
-            get(e.hash(),e.size(),out,progress);
+            get(e.hash(),e.size(),out,progress,e.name(),journal);
         }
         if (!Pack.hash(file).equals(e.hash())) throw new IOException("SHA-256 mismatch: "+e.name());
         try (var jar = new java.util.jar.JarFile(file.toFile())) {
             if (jar.size() == 0) throw new IOException("Empty jar");
         }
+        if (journal != null) Files.move(file, stage.resolve(e.name()));
+    }
+
+    public static final class IncompleteResponseException extends EOFException {
+        private final String fileName;
+
+        private IncompleteResponseException(String fileName, String message, EOFException cause) {
+            super(fileName == null ? message : message + " for " + fileName);
+            this.fileName = fileName;
+            if (cause != null) initCause(cause);
+        }
+
+        public String fileName() { return fileName; }
     }
 }

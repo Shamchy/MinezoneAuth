@@ -4,15 +4,18 @@ import com.minezone.auth.AuthPayloads;
 import net.minecraft.ChatFormatting;
 import java.util.List;
 import java.util.function.Consumer;
+import net.minecraft.Util;
 import net.minecraft.client.gui.GuiGraphics;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.FormattedCharSequence;
+import org.lwjgl.glfw.GLFW;
 
 /** Vanilla account form for clients that are still acquiring the compatible UI Kit. */
 final class AuthScreen extends Screen {
+    private static final long RESPONSE_TIMEOUT_MS = 30_000L;
     private int panelTop, panelHeight;
     private final String mode;
     private final String message;
@@ -29,6 +32,10 @@ final class AuthScreen extends Screen {
     private int qrScale, qrTop, formTop;
     private boolean copied, error;
     private EditBox passwordBox, confirmationBox;
+    private Button submitButton;
+    private String submitLabel;
+    private String transportError = "";
+    private long submittedAt = -1;
 
     AuthScreen(AuthPayloads.State state, boolean[][] qr, Consumer<List<String>> submit) {
         super(Component.literal(switch (state.mode()) {
@@ -51,7 +58,9 @@ final class AuthScreen extends Screen {
 
         String notice = text(message).getString();
         error = message.contains("§c") || notice.startsWith("Неверн") || notice.startsWith("Пароли не")
-                || notice.contains("слишком короткий") || notice.startsWith("Нет активной");
+                || notice.contains("слишком короткий") || notice.startsWith("Нет активной")
+                || notice.startsWith("Этот ник уже");
+        if (!transportError.isEmpty()) notice = transportError;
         // Current and legacy servers may send directions already included in the form.
         if (notice.startsWith("Вы администратор — включена 2FA.") || notice.equals("Введите пароль.")
                 || notice.equals("Введите пароль и код из приложения 2FA.")) notice = "";
@@ -61,7 +70,7 @@ final class AuthScreen extends Screen {
         qrScale = qr.length == 0 ? 0 : Math.max(0, Math.min(140, height - 12 - setupHeight) / qr.length);
         if (qrScale == 0 && disclosure == Disclosure.QR) disclosure = Disclosure.HIDDEN;
         messageLines = disclosure == Disclosure.QR || notice.isBlank() ? List.of()
-                : font.split(text((error ? "!  " : "") + notice), contentWidth());
+                : font.split(text((error || !transportError.isEmpty() ? "!  " : "") + notice), contentWidth());
         int messageHeight = messageLines.isEmpty() ? 0 : 5 + messageLines.size() * 11;
         boolean second = mode.equals("REGISTER") || mode.equals("LOGIN_2FA");
         int contentHeight = 99 + messageHeight + (second ? 39 : 0);
@@ -158,8 +167,74 @@ final class AuthScreen extends Screen {
 
     private void submit(int y, String label) {
         int w = Math.min(contentWidth(), 224);
-        addRenderableWidget(FallbackUi.button(font, text(label), (width - w) / 2, y, w, true, () -> submit.accept(List.of(
-                password.value, confirmation.value, code == null ? "" : code.getValue()))));
+        submitLabel = label;
+        submitButton = addRenderableWidget(FallbackUi.button(font, text(label), (width - w) / 2, y, w, true, this::send));
+        refreshSubmissionControls();
+    }
+
+    @Override
+    protected void setInitialFocus() {
+        if (error || !transportError.isEmpty()) {
+            setInitialFocus(retryField());
+        } else {
+            super.setInitialFocus();
+        }
+    }
+
+    private EditBox retryField() {
+        if (setup) return code;
+        if (password.value.isEmpty()) return passwordBox;
+        if (confirmationBox != null && confirmation.value.isEmpty()) return confirmationBox;
+        if (code != null && (code.getValue().isEmpty() || message.contains("код"))) return code;
+        if (confirmationBox != null && message.contains("не совпадают")) return confirmationBox;
+        return passwordBox;
+    }
+
+    private void send() {
+        if (submittedAt >= 0) return;
+        submittedAt = Util.getMillis();
+        refreshSubmissionControls();
+        try {
+            submit.accept(List.of(password.value, confirmation.value, code == null ? "" : code.getValue()));
+        } catch (RuntimeException sendFailed) {
+            // The connection can close while the form is still handling input.
+            restoreAfterTransportError("Не удалось отправить запрос. Попробуйте ещё раз.");
+        }
+    }
+
+    private void refreshSubmissionControls() {
+        boolean waiting = submittedAt >= 0;
+        submitButton.active = !waiting;
+        submitButton.setMessage(text(waiting ? "Проверяем…" : submitLabel));
+        if (passwordBox != null) passwordBox.setEditable(!waiting);
+        if (confirmationBox != null) confirmationBox.setEditable(!waiting);
+        if (code != null) code.setEditable(!waiting);
+    }
+
+    private void restoreAfterTransportError(String notice) {
+        submittedAt = -1;
+        disclosure = Disclosure.HIDDEN;
+        transportError = notice;
+        rebuildWidgets();
+    }
+
+    @Override
+    public void tick() {
+        if (submittedAt >= 0 && Util.getMillis() - submittedAt >= RESPONSE_TIMEOUT_MS) {
+            restoreAfterTransportError("Сервер не ответил. Попробуйте ещё раз.");
+        }
+    }
+
+    @Override
+    public boolean keyPressed(int keyCode, int scanCode, int modifiers) {
+        if (keyCode == GLFW.GLFW_KEY_ENTER || keyCode == GLFW.GLFW_KEY_KP_ENTER) {
+            if (submittedAt >= 0) return true;
+            if (getFocused() == null || getFocused() instanceof EditBox) {
+                send();
+                return true;
+            }
+        }
+        return super.keyPressed(keyCode, scanCode, modifiers);
     }
 
     @Override
@@ -171,15 +246,16 @@ final class AuthScreen extends Screen {
     public void renderBackground(GuiGraphics graphics, int mouseX, int mouseY, float delta) {
         FallbackUi.window(graphics, font, width, height, panelTop, contentWidth() + 24, panelHeight,
                 title.getString(), error ? FallbackUi.ERROR : FallbackUi.MINT);
-        for (int i = 0; i < messageLines.size(); i++) {
+        boolean showStatus = submittedAt < 0;
+        for (int i = 0; showStatus && i < messageLines.size(); i++) {
             var line = messageLines.get(i);
             graphics.drawString(font, line, (width - font.width(line)) / 2, panelTop + 27 + i * 11,
-                    color(error ? "error" : "muted"), false);
+                    color(error || !transportError.isEmpty() ? "error" : "muted"), false);
         }
         if (!setup) {
-            boolean codeError = error && message.contains("код");
-            label(graphics, passwordBox, "Пароль", error && !codeError);
-            if (confirmationBox != null) label(graphics, confirmationBox, "Повторите пароль", error);
+            boolean codeError = showStatus && error && message.contains("код");
+            label(graphics, passwordBox, "Пароль", showStatus && error && !codeError);
+            if (confirmationBox != null) label(graphics, confirmationBox, "Повторите пароль", showStatus && error);
             if (code != null) label(graphics, code, "Код из приложения (6 цифр)", codeError);
             return;
         }
@@ -196,7 +272,7 @@ final class AuthScreen extends Screen {
         line(graphics, y - 35, copied ? "Ключ в буфере обмена. Очистите его" : "Сохраните ключ в безопасном месте",
                 copied ? "success" : "muted");
         line(graphics, y - 24, copied ? "после сохранения ключа." : "для восстановления доступа.", "muted");
-        label(graphics, code, "2. Введите код из приложения (6 цифр)", error);
+        label(graphics, code, "2. Введите код из приложения (6 цифр)", showStatus && error);
     }
 
     private void label(GuiGraphics g, EditBox box, String label, boolean invalid) {

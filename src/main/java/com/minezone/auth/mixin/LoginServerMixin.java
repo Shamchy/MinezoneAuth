@@ -17,6 +17,7 @@ import java.util.concurrent.ThreadLocalRandom;
 abstract class LoginServerMixin {
     @Shadow @Final Connection connection;
     @Unique private int minezone$id;
+    @Unique private boolean minezone$optionalPending;
     @Unique private GameProfile minezone$profile;
     @Unique private LoginOffer minezone$index;
     @Unique private volatile boolean minezone$waiting;
@@ -33,13 +34,19 @@ abstract class LoginServerMixin {
     private void minezone$offer(GameProfile profile, CallbackInfo ci) {
         if (minezone$sent || connection.isMemoryConnection()) return;
         minezone$sent = true;
-        var offer = UpdateHost.offer(connection.getRemoteAddress());
-        if (offer == null) return;
-        minezone$id = ThreadLocalRandom.current().nextInt(1,Integer.MAX_VALUE);
+        var offers = UpdateHost.loginOffers(connection.getRemoteAddress(), profile.getId(), profile.getName());
+        if (offers == null) return;
+        // Reserve id + 1 for the standard query when a catalog is offered first.
+        minezone$id = ThreadLocalRandom.current().nextInt(1, Integer.MAX_VALUE - 1);
         minezone$profile = profile;
-        minezone$index = offer;
+        minezone$index = offers.required();
+        minezone$optionalPending = offers.optional() != null;
         minezone$waiting = true;
-        connection.send(new ClientboundCustomQueryPacket(minezone$id,offer));
+        if (minezone$optionalPending) {
+            connection.send(new ClientboundCustomQueryPacket(minezone$id, offers.optional()));
+        } else {
+            connection.send(new ClientboundCustomQueryPacket(minezone$id, minezone$index));
+        }
         ci.cancel();
     }
 
@@ -47,6 +54,13 @@ abstract class LoginServerMixin {
     private void minezone$answer(ServerboundCustomQueryAnswerPacket packet, CallbackInfo ci) {
         if (minezone$waiting && packet.transactionId() == minezone$id) {
             ci.cancel();
+            if (minezone$optionalPending) {
+                // Minecraft decodes even a null answer as DiscardedQueryAnswerPayload.
+                // Only the transaction ID matters here. Reports belong to the next query.
+                minezone$optionalPending = false;
+                connection.send(new ClientboundCustomQueryPacket(++minezone$id, minezone$index));
+                return;
+            }
             if (packet.payload() instanceof SyncReport report
                     && !UpdateHost.acceptReport(minezone$index, minezone$profile.getId(),
                             minezone$profile.getName(), report)) {

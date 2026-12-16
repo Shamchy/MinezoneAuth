@@ -20,7 +20,7 @@ final class RecoveryScreen extends Screen {
         var rows = model.details();
         String pin = rows.size() == 4 ? rows.get(2).getString() + rows.get(3).getString() : "";
         fingerprint = pin.matches("[0-9a-fA-F]{64}") ? pin : "";
-        fileStart = !rows.isEmpty() && (model.locked() || rows.getFirst().getString().startsWith("Старые версии")) ? 1 : 0;
+        fileStart = !rows.isEmpty() && (model.locked() || rows.getFirst().getString().matches("(Старые версии|Замена файлов).*")) ? 1 : 0;
     }
 
     private int count() { return model.details().size() - fileStart; }

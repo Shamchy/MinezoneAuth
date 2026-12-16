@@ -4,6 +4,15 @@
   "package": "com.minezone.auth.mixin",
   "compatibilityLevel": "JAVA_21",
   "mixins": ["ServerTransportMixin", "LoginServerMixin", "SyncReportMixin"],
-  "client": ["QueryMixin", "LoginClientMixin"],
+  "client": ["QueryMixin", "LoginClientMixin", "XaeroWorldMapHighlightersMixin", "XaeroMinimapHighlightersMixin",
+    "JourneyHudMixin",
+    "JourneyMapRendererMixin",
+    "JourneyRegionPolygonMixin",
+    "JourneyBeaconsMixin",
+    "JourneyKeysMixin",
+    "XaeroHudMixin",
+    "XaeroWaypointsMixin",
+    "XaeroWorldKeysMixin",
+    "XaeroHudKeysMixin"],
   "injectors": { "defaultRequire": 1 }
 }

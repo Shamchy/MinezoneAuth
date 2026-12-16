@@ -82,6 +82,21 @@ final class UpdateWarnings {
         return pending.get(player.connection.getConnection());
     }
 
+    // The old region handlers link JourneyMap classes unconditionally, even without the map.
+    // Keep this tied to the upgrade connection, including after the player accepts the offer.
+    static boolean awaitingUpgrade(ServerPlayer player) {
+        return awaitingUpgrade(pending.get(player.connection.getConnection()));
+    }
+
+    static boolean awaitingUpgrade(Schedule schedule) {
+        return schedule != null && schedule.repeat;
+    }
+
+    static String instructions(boolean inline) {
+        return inline ? "Выбери «Скачать и перезапустить». После перезапуска зайди снова."
+                : "Если окна нет, нажми U. Сначала скачай обновление, затем закрой игру. «Позже» отменит установку.";
+    }
+
     static boolean acknowledgeInfoRequest(ServerPlayer player) {
         var schedule = eligible(player);
         return schedule != null && schedule.acknowledgeInfoRequest();
@@ -99,7 +114,7 @@ final class UpdateWarnings {
             return 0;
         }
         player.sendSystemMessage(Component.literal(
-                "§aНажми «Скачать и перезапустить». Если окна нет, нажми U. После перезапуска зайди снова."));
+                "§a" + instructions(schedule.inline)));
         ServerUpdates.offerUpgrade(player, schedule.inline);
         return 1;
     }
@@ -130,16 +145,16 @@ final class UpdateWarnings {
                 return;
             }
             player.sendSystemMessage(Component.literal(
-                    "§6§l[MineZone] §fОбновление для Windows • Переходим на JourneyMap.\n"
+                    "§6§l[MineZone] §fОбновление для Windows • Выбор карты после обновления.\n"
                     + "§cБез резервной копии удалятся JAR Xaero World Map, Minimap и Lib, старые minezoneauth-*.jar и mods/.updates.\n"
-                    + "§fВ окне выбери «Скачать и перезапустить» или «Выйти из игры».\n")
+                    + "§f" + instructions(schedule.inline) + "\n")
                     .append(Component.literal("[Открыть обновление MineZone]")
                             .withStyle(style -> style.withColor(ChatFormatting.GREEN).withUnderlined(true)
                                     .withClickEvent(new ClickEvent(ClickEvent.Action.RUN_COMMAND,
                                             "/mzupdate windows " + schedule.code())))));
         } else {
             player.displayClientMessage(Component.literal(
-                    "§eMinezoneAuth 1.3.6 и ниже • Инструкция в чате"), true);
+                    "§eСтарый обновлятор • Инструкция в чате"), true);
         }
     }
 }

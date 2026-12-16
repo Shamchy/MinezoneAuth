@@ -20,8 +20,8 @@ import java.util.List;
 
 /** Раздача JAR через TLS на этапе Login. Старые игровые каналы остаются для совместимости. */
 public final class ServerUpdates {
-    private static boolean hasUpdates;
-    private static Upgrade upgrade;
+    private static volatile boolean hasUpdates;
+    private static volatile Upgrade upgrade;
 
     private ServerUpdates() {}
 
@@ -32,23 +32,18 @@ public final class ServerUpdates {
         var dir = config.resolve("client-updates");
         try {
             Files.createDirectories(dir);
-            List<String> names;
-            try (var stream = Files.list(dir)) {
-                names = ServerManifest.select(stream.toList(), (file, reason) ->
-                        MinezoneAuth.LOGGER.warn("ServerUpdates: пропущен {} ({})", file.getFileName(), reason))
-                        .stream().map(path -> path.getFileName().toString()).toList();
-            }
-            hasUpdates = !names.isEmpty();
             if (FMLEnvironment.dist.isDedicatedServer()) Setup.initialize(config);
-            UpdateHost.reload(config, names);
-            if (UpdateHost.fingerprint() != null) {
+            String version = serverVersion();
+            UpdateHost.watch(config, (directory, selected) -> {
+                selected.forEach(name -> MinezoneAuth.LOGGER.info("ServerUpdates: файл {}", name));
+                hasUpdates = !selected.isEmpty();
                 try {
-                    upgrade = upgrade(dir, names, serverVersion());
+                    upgrade = upgrade(directory, selected, version);
                 } catch (Exception ex) {
+                    upgrade = null;
                     MinezoneAuth.LOGGER.error("Legacy Auth upgrade unavailable", ex);
                 }
-                names.forEach(name -> MinezoneAuth.LOGGER.info("ServerUpdates: файл {}", name));
-            }
+            });
             MinezoneAuth.LOGGER.info("MineZone update certificate SHA-256: {}", UpdateHost.fingerprint());
             MinezoneAuth.LOGGER.info("MineZone UpdateModpackPort={} (0 = game port)", UpdateHost.port());
         } catch (Exception ex) {
@@ -124,19 +119,21 @@ public final class ServerUpdates {
     }
 
     public static void sendInfo(ServerPlayer player) {
-        if (upgrade != null && UpdateWarnings.acknowledgeInfoRequest(player))
-            PacketDistributor.sendToPlayer(player, upgradeWarning(upgrade));
+        var offer = upgrade;
+        if (offer != null && UpdateWarnings.acknowledgeInfoRequest(player))
+            PacketDistributor.sendToPlayer(player, upgradeWarning(offer));
     }
 
     public static void handleRequest(ServerPlayer player, String name) {
-        if (upgrade == null || !upgrade.entry().name().equals(name) || !UpdateWarnings.canRequestFile(player)) {
+        var offer = upgrade;
+        if (offer == null || !offer.entry().name().equals(name) || !UpdateWarnings.canRequestFile(player)) {
             PacketDistributor.sendToPlayer(player, new AuthPayloads.FileDone(name, false,
                     "Обновление недоступно. Проверь личное сообщение MineZone в чате."));
             return;
         }
         UpdateWarnings.stop(player);
         com.minezone.auth.early.SyncTracker.requested(player.getUUID(), name, System.currentTimeMillis());
-        upgrade.chunks(chunk -> PacketDistributor.sendToPlayer(player, chunk));
+        offer.chunks(chunk -> PacketDistributor.sendToPlayer(player, chunk));
         PacketDistributor.sendToPlayer(player, new AuthPayloads.FileDone(name, true, ""));
     }
 }

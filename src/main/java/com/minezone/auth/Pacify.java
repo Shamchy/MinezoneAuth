@@ -39,10 +39,8 @@ public final class Pacify {
 
     @SubscribeEvent
     public static void onTargetChange(LivingChangeTargetEvent e) {
-        if (!AuthManager.get().isPacifyOn()) {
-            return;
-        }
         if (e.getNewAboutToBeSetTarget() instanceof ServerPlayer sp
+                && AuthManager.get().isPacifyOn()
                 && AuthManager.get().isOwner(sp.getGameProfile().getName())) {
             e.setCanceled(true);
         }

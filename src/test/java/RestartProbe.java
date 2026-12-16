@@ -9,7 +9,9 @@ public class RestartProbe {
     public static void main(String[] args) throws Exception {
         Path cwd=Path.of("").toAbsolutePath();
         if (args.length==0) {
-            for (String mode:List.of("restart","modrinth","argfile","early-exit","cancel","failed")) {
+            var modes = new ArrayList<>(List.of("restart","modrinth","argfile","early-exit","cancel","failed"));
+            if (java.io.File.separatorChar == '/') modes.add("hangup");
+            for (String mode:modes) {
                 Path root=Files.createTempDirectory("Minezone test ").toRealPath();
                 boolean windowed = java.io.File.separatorChar == '\\' && mode.equals("restart");
                 String exe=Path.of(System.getProperty("java.home"),"bin",windowed ? "javaw.exe" : "java").toString();
@@ -89,7 +91,16 @@ public class RestartProbe {
         for(String name:List.of("move","keep")) Files.write(stage.resolve(name),Pack.encode(List.of()));
         if(args[0].equals("failed")) Files.writeString(file,"bad");
         var helper=Installer.prepare(stage);
-        if(args[0].equals("cancel")) helper.getOutputStream().close();
+        if (!Files.isRegularFile(stage.resolve("installer.ready")) || Files.exists(stage.resolve("backup")))
+            throw new AssertionError("Installer must be ready and waiting before exit");
+        if (args[0].equals("hangup")) {
+            // Terminal closes as soon as the user chooses exit without relaunch.
+            helper.getOutputStream().close();
+            if (new ProcessBuilder("/bin/kill", "-HUP", Long.toString(helper.pid())).start().waitFor() != 0)
+                throw new AssertionError("Could not simulate terminal hangup");
+            if (helper.waitFor(150, TimeUnit.MILLISECONDS))
+                throw new AssertionError("Installer exited on hangup: " + helper.exitValue());
+        } else if(args[0].equals("cancel")) helper.getOutputStream().close();
         else {
             if (args[0].equals("argfile")) Files.delete(cwd.resolve("vm.args"));
             var command = LaunchCommand.current();

@@ -14,7 +14,19 @@ final class PreviousUpdater {
     static void run(Path root, Path files, int port, String auth, Path kit, Path clients) throws Exception {
         String kitName = kit.getFileName().toString();
         Files.copy(kit, files.resolve(kitName));
-        UpdateHost.reload(root, List.of(auth, kitName));
+        var required = new ArrayList<>(List.of(auth, kitName));
+        for (String id : List.of("customtabcompiler", "structurizepacksync", "journeymap_waypoint_sync", "minezone_admin_panel")) {
+            String name = id + "-2.0.0.jar";
+            EarlySmoke.fixture(files.resolve(name), id, "2.0.0");
+            required.add(name);
+        }
+        var offered = new ArrayList<>(required);
+        for (String map : List.of("journeymap", "xaerominimap", "xaeroworldmap")) {
+            String name = map + "-2.0.0.jar";
+            EarlySmoke.fixture(files.resolve(name), map, "2.0.0");
+            offered.add(name);
+        }
+        UpdateHost.reload(root, offered);
         try (var versions = Files.list(clients)) {
             var releases = versions.filter(Files::isDirectory).sorted().toList();
             if (releases.isEmpty()) throw new AssertionError("No previous clients");
@@ -25,6 +37,9 @@ final class PreviousUpdater {
                 Path installed = mods.resolve("minezoneauth-" + old + ".jar");
                 compile(release, classes, installed);
                 Path personal = Files.writeString(mods.resolve("local-addon.jar"), "keep");
+                Path localMap = mods.resolve("xaerominimap-1.0.0.jar");
+                EarlySmoke.fixture(localMap, "xaerominimap", "1.0.0");
+                String originalMap = Pack.hash(localMap);
                 var offer = UpdateHost.offer(new InetSocketAddress("127.0.0.1", port));
                 // Keep the entire old update package isolated, including its nested classes.
                 // All other dependencies (NightConfig) are supplied by the test runtime.
@@ -43,18 +58,19 @@ final class PreviousUpdater {
                             .newInstance("127.0.0.1", port, offer.pin(), offer.ticket());
                     var check = peer.getMethod("check", Path.class);
                     var needed = (List<?>) check.invoke(client, mods);
-                    if (needed.size() != 2) throw new AssertionError("Expected Auth and UI Kit");
+                    if (needed.size() != required.size()) throw new AssertionError("Expected six required mods only");
                     var stage = installer.getMethod("stage", Path.class, peer, List.class, LongConsumer.class)
                             .invoke(null, mods, client, needed, (LongConsumer) n -> {});
                     installer.getMethod("apply", Path.class, Path.class).invoke(null, mods, stage);
                     if (Files.exists(installed) || !"keep".equals(Files.readString(personal)))
                         throw new AssertionError(old + " left a duplicate or removed an unrelated file");
-                    for (String file : List.of(auth, kitName)) {
+                    if (!originalMap.equals(Pack.hash(localMap))) throw new AssertionError("Unselected map replaced");
+                    for (String file : required) {
                         if (!Pack.hash(files.resolve(file)).equals(Pack.hash(mods.resolve(file))))
                             throw new AssertionError(old + " installed incorrect " + file);
                     }
                     if (!((List<?>) check.invoke(client, mods)).isEmpty()) throw new AssertionError("Repeated update");
-                    System.out.println("PASS: " + old + " downloaded and installed Auth + UI Kit and rechecked");
+                    System.out.println("PASS: " + old + " installed six required mods, preserved optional map and rechecked");
                 }
             }
         }

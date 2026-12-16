@@ -1,8 +1,8 @@
 package com.minezone.auth;
 
-import com.google.gson.Gson;
-import com.google.gson.GsonBuilder;
-import com.google.gson.reflect.TypeToken;
+import com.minezone.auth.storage.StorageGuard;
+import com.minezone.auth.api.MineZoneAccess;
+import com.minezone.auth.storage.RegionStore;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.Style;
@@ -17,10 +17,7 @@ import net.neoforged.neoforge.network.registration.NetworkRegistry;
 import net.neoforged.neoforge.server.ServerLifecycleHooks;
 
 import java.io.IOException;
-import java.lang.reflect.Type;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -29,7 +26,7 @@ import java.util.UUID;
 
 /**
  * Государства: ломаные границы-полигоны с гражданством и чат-тегами.
- * Данные — config/minezoneauth/regions.json. Правят владелец (owner.txt) и админы (admins.txt).
+ * Данные — config/minezoneauth/regions.db. Роли владельца и администраторов проверяет MinezoneAuth.
  * Отрисовка: JourneyMap (официальный server-overlay API), BlueMap (онлайн-карта),
  * у игроков — светящиеся стены в мире (клавиша B) и уведомления о входе на территорию.
  */
@@ -39,22 +36,35 @@ public final class Regions {
             0xFFFF5555, 0xFF55AAFF, 0xFF55FF55, 0xFFFFAA00,
             0xFFFF55FF, 0xFF00FFFF, 0xFFAAFF55, 0xFFFF9955};
 
+    private static final String SAVE_ERROR = "§cРегион не сохранён. Проверьте журнал сервера.";
     private static Regions INSTANCE;
 
-    public static Regions get() {
+    public static synchronized Regions get() {
         if (INSTANCE == null) {
             INSTANCE = new Regions();
         }
         return INSTANCE;
     }
 
+    public static synchronized void shutdown() {
+        INSTANCE = null;
+    }
+
     /** Регион-государство. */
     public static final class Region {
-        public String name = "";
-        public int color = 0xFFFF5555;
-        public String owner = "";
-        public List<String> citizens = new ArrayList<>();
-        public List<Integer> points = new ArrayList<>(); // x0, z0, x1, z1, ...
+        public final String name;
+        public final int color;
+        public final String owner;
+        public final List<String> citizens;
+        public final List<Integer> points; // x0, z0, x1, z1, ...
+
+        public Region(String name, int color, String owner, List<String> citizens, List<Integer> points) {
+            this.name = name;
+            this.color = color;
+            this.owner = owner;
+            this.citizens = List.copyOf(citizens);
+            this.points = List.copyOf(points);
+        }
     }
 
     /** Незавершённый черновик границы. */
@@ -64,41 +74,46 @@ public final class Regions {
         public final List<Integer> points = new ArrayList<>();
     }
 
-    private final Path file = FMLPaths.CONFIGDIR.get().resolve("minezoneauth").resolve("regions.json");
-    private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
-    private final List<Region> regions = new ArrayList<>();
+    private final RegionStore store;
+    private volatile List<Region> regions;
     private final Map<UUID, Draft> drafts = new HashMap<>();
     private final Map<UUID, String> lastRegion = new HashMap<>();
     private int tickCounter = 0;
 
     private Regions() {
-        load();
-    }
-
-    private void load() {
-        regions.clear();
-        if (Files.exists(file)) {
-            try {
-                Type type = new TypeToken<List<Region>>() {
-                }.getType();
-                List<Region> loaded = gson.fromJson(Files.readString(file, StandardCharsets.UTF_8), type);
-                if (loaded != null) {
-                    regions.addAll(loaded);
-                }
-            } catch (Exception ex) {
-                MinezoneAuth.LOGGER.error("Minezone: не удалось прочитать regions.json", ex);
-            }
+        try {
+            var dir = FMLPaths.CONFIGDIR.get().resolve("minezoneauth");
+            StorageGuard.verifyBeforeOpen(dir);
+            store = new RegionStore(dir);
+            regions = store.load();
+        } catch (IOException ex) {
+            throw new UncheckedIOException("Minezone: не удалось открыть хранилище регионов", ex);
         }
         MinezoneAuth.LOGGER.info("Minezone: регионов загружено: {}", regions.size());
     }
 
-    private void save() {
+    private boolean persist(List<Region> updated) {
         try {
-            Files.createDirectories(file.getParent());
-            Files.writeString(file, gson.toJson(regions), StandardCharsets.UTF_8);
+            store.save(updated);
         } catch (IOException ex) {
-            MinezoneAuth.LOGGER.error("Minezone: не удалось сохранить regions.json", ex);
+            MinezoneAuth.LOGGER.error("Minezone: не удалось сохранить regions.db", ex);
+            return false;
         }
+        regions = List.copyOf(updated);
+        onChanged();
+        return true;
+    }
+
+    private boolean addRegion(Region region) {
+        var updated = new ArrayList<>(regions);
+        updated.add(region);
+        return persist(updated);
+    }
+
+    private boolean replaceRegion(Region current, Region updated) {
+        var snapshot = new ArrayList<>(regions);
+        snapshot.set(snapshot.indexOf(current), updated);
+        return persist(snapshot);
     }
 
     public List<Region> all() {
@@ -116,14 +131,7 @@ public final class Regions {
 
     /** Право управлять регионами: консоль/опы, владелец и админы мода. */
     public boolean canManage(CommandSourceStack src) {
-        if (src.hasPermission(2)) {
-            return true;
-        }
-        if (src.getEntity() instanceof ServerPlayer sp) {
-            String n = sp.getGameProfile().getName();
-            return AuthManager.get().isOwner(n) || AuthManager.get().isAdmin(n);
-        }
-        return false;
+        return MineZoneAccess.showRegionCommands(src);
     }
 
     // ---------- геометрия ----------
@@ -213,15 +221,10 @@ public final class Regions {
         if (n < 3) {
             return "§cНужно минимум 3 точки. Поставлено: " + n + ".";
         }
-        Region r = new Region();
-        r.name = d.name;
-        r.color = d.color;
-        r.owner = sp.getGameProfile().getName();
-        r.points.addAll(d.points);
-        regions.add(r);
+        var r = new Region(d.name, d.color, sp.getGameProfile().getName(), List.of(), d.points);
+        if (!addRegion(r)) return SAVE_ERROR;
         drafts.remove(sp.getUUID());
         sendDraft(sp);
-        onChanged();
         return "§aРегион §e" + r.name + "§a создан (" + n + " точек)! Границы видны на JourneyMap, онлайн-карте BlueMap и в мире (клавиша §eB§a).";
     }
 
@@ -235,6 +238,7 @@ public final class Regions {
 
     /** Точка по клику в режиме выделения (ПКМ — добавить, ЛКМ — убрать последнюю). */
     public void pointByClick(ServerPlayer sp, int x, int z, boolean remove) {
+        if (!MineZoneAccess.allowed(sp, MineZoneAccess.REGIONS_MANAGE)) return;
         Draft d = drafts.get(sp.getUUID());
         if (d == null) {
             sp.sendSystemMessage(Component.literal("§cНет активного черновика границы: /region create \"Название\"."));
@@ -258,6 +262,7 @@ public final class Regions {
 
     /** Действие из экрана-редактора карты: "done" — завершить, "cancel" — отменить. */
     public void regionAction(ServerPlayer sp, String action) {
+        if (!MineZoneAccess.allowed(sp, MineZoneAccess.REGIONS_MANAGE)) return;
         switch (action) {
             case "done" -> sp.sendSystemMessage(Component.literal(finish(sp)));
             case "cancel" -> sp.sendSystemMessage(Component.literal(cancelDraft(sp)));
@@ -273,12 +278,9 @@ public final class Regions {
         if (byName(name) != null) {
             return "§cРегион с таким названием уже есть.";
         }
-        Region r = new Region();
-        r.name = name;
-        r.color = (colorHex == null || colorHex.isEmpty()) ? nextColor() : parseColor(colorHex, nextColor());
-        r.points.addAll(List.of(x1, z1, x2, z1, x2, z2, x1, z2));
-        regions.add(r);
-        onChanged();
+        int color = (colorHex == null || colorHex.isEmpty()) ? nextColor() : parseColor(colorHex, nextColor());
+        var r = new Region(name, color, "", List.of(), List.of(x1, z1, x2, z1, x2, z2, x1, z2));
+        if (!addRegion(r)) return SAVE_ERROR;
         return "§aПрямоугольный регион §e" + name + "§a создан: (" + x1 + "," + z1 + ") → (" + x2 + "," + z2 + ").";
     }
 
@@ -289,8 +291,9 @@ public final class Regions {
         if (r == null) {
             return "§cРегион не найден.";
         }
-        regions.remove(r);
-        onChanged();
+        var updated = new ArrayList<>(regions);
+        updated.remove(r);
+        if (!persist(updated)) return SAVE_ERROR;
         return "§aРегион §e" + name + "§a удалён.";
     }
 
@@ -305,8 +308,7 @@ public final class Regions {
         if (byName(newName) != null) {
             return "§cРегион с таким названием уже есть.";
         }
-        r.name = newName;
-        onChanged();
+        if (!replaceRegion(r, new Region(newName, r.color, r.owner, r.citizens, r.points))) return SAVE_ERROR;
         return "§aРегион переименован: §e" + name + " §a→ §e" + newName + "§a.";
     }
 
@@ -315,8 +317,8 @@ public final class Regions {
         if (r == null) {
             return "§cРегион не найден.";
         }
-        r.color = parseColor(hex, r.color);
-        onChanged();
+        var updated = new Region(r.name, parseColor(hex, r.color), r.owner, r.citizens, r.points);
+        if (!replaceRegion(r, updated)) return SAVE_ERROR;
         return "§aЦвет региона §e" + name + "§a обновлён.";
     }
 
@@ -325,8 +327,7 @@ public final class Regions {
         if (r == null) {
             return "§cРегион не найден.";
         }
-        r.owner = nick;
-        onChanged();
+        if (!replaceRegion(r, new Region(r.name, r.color, nick, r.citizens, r.points))) return SAVE_ERROR;
         return "§aВладелец региона §e" + name + "§a: §e" + nick + "§a.";
     }
 
@@ -335,19 +336,20 @@ public final class Regions {
         if (r == null) {
             return "§cРегион не найден.";
         }
-        boolean present = r.citizens.stream().anyMatch(c -> c.equalsIgnoreCase(nick));
+        var citizens = new ArrayList<>(r.citizens);
+        boolean present = citizens.stream().anyMatch(c -> c.equalsIgnoreCase(nick));
         if (add) {
             if (present) {
                 return "§e" + nick + "§e уже гражданин этого региона.";
             }
-            r.citizens.add(nick);
+            citizens.add(nick);
         } else {
             if (!present) {
                 return "§e" + nick + "§e не гражданин этого региона.";
             }
-            r.citizens.removeIf(c -> c.equalsIgnoreCase(nick));
+            citizens.removeIf(c -> c.equalsIgnoreCase(nick));
         }
-        onChanged();
+        if (!replaceRegion(r, new Region(r.name, r.color, r.owner, citizens, r.points))) return SAVE_ERROR;
         return add
                 ? "§aИгрок §e" + nick + "§a стал гражданином региона §e" + name + "§a."
                 : "§aИгрок §e" + nick + "§a больше не гражданин региона §e" + name + "§a.";
@@ -412,7 +414,6 @@ public final class Regions {
     }
 
     private void onChanged() {
-        save();
         MinecraftServer server = ServerLifecycleHooks.getCurrentServer();
         if (server != null) {
             for (ServerPlayer sp : server.getPlayerList().getPlayers()) {
@@ -424,7 +425,7 @@ public final class Regions {
     }
 
     private void sendAll(ServerPlayer sp) {
-        if (!clientHas(sp, AuthPayloads.RegionList.TYPE)) {
+        if (UpdateWarnings.awaitingUpgrade(sp) || !clientHas(sp, AuthPayloads.RegionList.TYPE)) {
             return;
         }
         List<AuthPayloads.RegionInfo> infos = new ArrayList<>();
@@ -436,7 +437,7 @@ public final class Regions {
     }
 
     private void sendDraft(ServerPlayer sp) {
-        if (!clientHas(sp, AuthPayloads.RegionDraft.TYPE)) {
+        if (UpdateWarnings.awaitingUpgrade(sp) || !clientHas(sp, AuthPayloads.RegionDraft.TYPE)) {
             return;
         }
         Draft d = drafts.get(sp.getUUID());

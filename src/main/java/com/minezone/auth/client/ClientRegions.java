@@ -19,6 +19,7 @@ import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
 import net.neoforged.fml.ModList;
+import net.neoforged.neoforge.client.event.ClientPlayerNetworkEvent;
 import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
 import net.neoforged.neoforge.client.event.RenderLevelStageEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
@@ -48,6 +49,40 @@ public final class ClientRegions {
         }
     }
 
+    private static boolean xaeroWorldMap = ModList.get().isLoaded("xaeroworldmap");
+    private static boolean xaeroMinimap = ModList.get().isLoaded("xaerominimap");
+
+    private static void refreshXaeroRegions() {
+        if (regions.isEmpty() || !xaeroWorldMap && !xaeroMinimap) {
+            XaeroRegionLayer.INSTANCE.replace(List.of());
+        } else {
+            XaeroRegionLayer.INSTANCE.replace(regions.stream()
+                    .filter(region -> region.points().size() >= 6 && region.points().size() % 2 == 0)
+                    .map(region -> new XaeroRegionLayer.Polygon(region.name(), region.color(), region.points()))
+                    .toList());
+        }
+        if (xaeroWorldMap) {
+            try {
+                XaeroWorldMapRegions.refresh();
+            } catch (LinkageError incompatible) {
+                xaeroWorldMap = false;
+                MinezoneAuth.LOGGER.warn("Could not refresh the MineZone region overlay in Xaero World Map", incompatible);
+            } catch (RuntimeException refreshFailed) {
+                MinezoneAuth.LOGGER.debug("Xaero World Map could not refresh its current region layer", refreshFailed);
+            }
+        }
+        if (xaeroMinimap) {
+            try {
+                XaeroMinimapRegions.refresh();
+            } catch (LinkageError incompatible) {
+                xaeroMinimap = false;
+                MinezoneAuth.LOGGER.warn("Could not refresh the MineZone region overlay in Xaero Minimap", incompatible);
+            } catch (RuntimeException refreshFailed) {
+                MinezoneAuth.LOGGER.debug("Xaero Minimap could not refresh its current region layer", refreshFailed);
+            }
+        }
+    }
+
     private static final List<AuthPayloads.RegionInfo> regions = new ArrayList<>();
     private static AuthPayloads.RegionDraft draft = null;
     /** Стены границ в мире. По умолчанию скрыты (B или /region borders on). */
@@ -70,9 +105,21 @@ public final class ClientRegions {
     public static void handleRegionList(AuthPayloads.RegionList list) {
         regions.clear();
         regions.addAll(list.regions());
+        refreshXaeroRegions();
         withJourneyMap(() -> {
             JmOverlays.update(regions);
             JmRegionEditor.ensure();
+        });
+    }
+
+    @SubscribeEvent
+    public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
+        regions.clear();
+        draft = null;
+        refreshXaeroRegions();
+        withJourneyMap(() -> {
+            JmOverlays.update(regions);
+            JmRegionEditor.updateDraft(null);
         });
     }
 
@@ -114,12 +161,13 @@ public final class ClientRegions {
         if (AccountViews.isRegionMapOpen(mc)) return;
 
         // Новый черновик без JourneyMap можно открыть в редакторе UI Kit.
-        if (draft.points().isEmpty() && mc.screen == null && !journeyMap
+        boolean useJourney = journeyMap && MapPresentation.current() != MapPresentation.XAERO;
+        if (draft.points().isEmpty() && mc.screen == null && !useJourney
                 && AccountViews.showRegionMap(mc, regions)) {
             return;
         }
         if (mc.player != null) {
-            String how = journeyMap
+            String how = useJourney
                     ? "§aКлавиша J§e — карта JourneyMap: §aЛКМ§e — точка, §aПКМ§e — убрать последнюю, кнопки ✔/✖ в тулбаре карты"
                     : "§aПКМ§e — точка, §aЛКМ§e — убрать последнюю, §a/rmap§e — карта";
             mc.player.displayClientMessage(Component.literal(

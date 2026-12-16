@@ -8,6 +8,7 @@ import java.util.*;
 public final class Pack {
     public static final int MAGIC = 0x4d5a5501;
     public static final String INDEX = "0".repeat(64);
+    static final String OPTIONAL_INDEX = "d".repeat(64);
     static final String DETAILS = "e".repeat(64);
     static final String FAILURE = "f".repeat(64);
     public static final int MAX_INDEX = 262144;
@@ -45,6 +46,12 @@ public final class Pack {
 
     public static String hash(Path path) throws IOException {
         try (InputStream in = Files.newInputStream(path, LinkOption.NOFOLLOW_LINKS)) {
+            return hashStream(in);
+        }
+    }
+
+    static String hashStream(InputStream in) throws IOException {
+        try {
             var digest = MessageDigest.getInstance("SHA-256");
             new DigestInputStream(in, digest).transferTo(OutputStream.nullOutputStream());
             return HexFormat.of().formatHex(digest.digest());

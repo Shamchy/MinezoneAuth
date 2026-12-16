@@ -9,12 +9,130 @@ import java.net.*;
 import java.security.*;
 
 public class EarlySmoke {
-    private static void fixture(Path path, String id, String version) throws Exception {
+    static void hotReplacement(Path root, int port) throws Exception {
+        Path config = Files.createDirectory(root.resolve("hot"));
+        for (String file : List.of("host.properties", "host.p12"))
+            Files.copy(root.resolve(file), config.resolve(file));
+        Path dir = Files.createDirectory(config.resolve("client-updates"));
+        Path old = dir.resolve("sync-0.8.0.jar"), next = dir.resolve("sync-0.9.0.jar");
+        fixture(old, "sync", "0.8.0");
+        var address = new InetSocketAddress("127.0.0.1", port);
+        var published = new java.util.concurrent.LinkedBlockingQueue<List<String>>();
+        UpdateHost.watch(config, (directory, names) -> published.add(names));
+        if (!published.remove().equals(List.of("sync-0.8.0.jar"))) throw new AssertionError("Startup list");
+        var login = UpdateHost.offer(address);
+        var oldPeer = new UpdatePeer("127.0.0.1", port, login.pin(), login.ticket());
+        Path lock = Files.createDirectory(config.resolve("updates-info.json.deploy-lock"));
+        Files.delete(old);
+        fixture(next, "sync", "0.9.0");
+        if (published.poll(2500, java.util.concurrent.TimeUnit.MILLISECONDS) != null)
+            throw new AssertionError("Exposed an uncommitted deployment");
+        Files.delete(lock);
+        if (!List.of("sync-0.9.0.jar").equals(published.poll(8, java.util.concurrent.TimeUnit.SECONDS)))
+            throw new AssertionError("Replacement was not published");
+        UUID legacy = UUID.randomUUID();
+        var fresh = UpdateHost.loginOffers(address, legacy, "LegacyTLS").required();
+        var newPeer = new UpdatePeer("127.0.0.1", port, fresh.pin(), fresh.ticket());
+        if (!Arrays.equals(login.index(), oldPeer.manifest()) || !Arrays.equals(fresh.index(), newPeer.manifest()))
+            throw new AssertionError("Ticket lost its catalog");
+        var oldEntry = Pack.decode(login.index()).getFirst();
+        var newEntry = Pack.decode(fresh.index()).getFirst();
+        if (oldEntry.hash().equals(newEntry.hash()) || !newEntry.hash().equals(Pack.hash(next)))
+            throw new AssertionError("Wrong content after hot replacement");
+        var stage = Files.createDirectory(config.resolve("download"));
+        if (!SyncTracker.list("LegacyTLS", System.currentTimeMillis()).isEmpty())
+            throw new AssertionError("Manifest request counted as an update");
+        oldPeer.download(oldEntry, stage, n -> {});
+        newPeer.download(newEntry, stage, n -> {});
+        Files.writeString(next, "incomplete");
+        if (published.poll(2500, java.util.concurrent.TimeUnit.MILLISECONDS) != null)
+            throw new AssertionError("Damaged archive was published");
+        var retained = UpdateHost.offer(address);
+        if (!Arrays.equals(fresh.index(), retained.index())) throw new AssertionError("Lost last good catalog");
+        newPeer.download(newEntry, Files.createDirectory(config.resolve("retry")), n -> {});
+        var again = UpdateHost.loginOffers(address, legacy, "LegacyTLS").required();
+        var againPeer = new UpdatePeer("127.0.0.1", port, again.pin(), again.ticket());
+        againPeer.download(newEntry, Files.createDirectory(config.resolve("second-login")), n -> {});
+        long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(2);
+        while (true) {
+            var rows = SyncTracker.list("LegacyTLS", System.currentTimeMillis());
+            if (rows.contains(newEntry.name()) && rows.getFirst().contains("попыток 2")) break;
+            if (System.nanoTime() > deadline) throw new AssertionError("Expected two tickets, three transfers: " + rows);
+            Thread.sleep(10);
+        }
+        SyncTracker.begin(legacy, "LegacyTLS", SyncReport.CLEAN, System.currentTimeMillis());
+        if (!SyncTracker.list("LegacyTLS", System.currentTimeMillis()).isEmpty())
+            throw new AssertionError("Verified login did not resolve old downloads");
+        System.out.println("PASS: live catalog, deployment lock, old and new TLS tickets, damaged replacement");
+    }
+
+    static void fixture(Path path, String id, String version) throws Exception {
         try (var jar = new java.util.jar.JarOutputStream(Files.newOutputStream(path))) {
             jar.putNextEntry(new java.util.jar.JarEntry("META-INF/neoforge.mods.toml"));
             jar.write(("[[mods]]\nmodId=\"" + id + "\"\nversion=\"" + version + "\"\n")
                     .getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
+    }
+
+    private static void checkOptionalCatalog(Path root, String mandatory, int port) throws Exception {
+        String optional = "journeymap-test.jar";
+        var files = root.resolve("client-updates");
+        fixture(files.resolve(optional), "journeymap", "1.0");
+        UpdateHost.reload(root, List.of(optional, mandatory));
+        var offers = UpdateHost.loginOffers(new InetSocketAddress("127.0.0.1", port));
+        var required = offers.required();
+        if (offers.optional() == null) throw new AssertionError("Optional query omitted");
+        var old = new UpdatePeer("127.0.0.1", port, required.pin(), required.ticket());
+        var mandatoryFiles = Pack.decode(required.index());
+        if (!mandatoryFiles.stream().map(Pack.Entry::name).toList().equals(List.of(mandatory))
+                || !Arrays.equals(required.index(), old.manifest()))
+            throw new AssertionError("Legacy clients see optional mods as required");
+
+        var buf = new net.minecraft.network.FriendlyByteBuf(io.netty.buffer.Unpooled.buffer());
+        try {
+            var codec = net.minecraft.network.protocol.login.ClientboundCustomQueryPacket.STREAM_CODEC;
+            codec.encode(buf, new net.minecraft.network.protocol.login.ClientboundCustomQueryPacket(41, offers.optional()));
+            buf.markReaderIndex();
+            var vanilla = codec.decode(buf);
+            if (vanilla.transactionId() != 41 || !vanilla.payload().id().equals(OptionalOffer.ID) || buf.isReadable())
+                throw new AssertionError("Legacy query reader could not skip optional catalog");
+            buf.resetReaderIndex();
+            if (buf.readVarInt() != 41 || !buf.readResourceLocation().equals(OptionalOffer.ID))
+                throw new AssertionError("Wrong optional query");
+            var catalog = OptionalMods.decode(OptionalOffer.read(buf).data());
+            if (!Arrays.equals(offers.optional().data(), old.optionalManifest())
+                    || catalog.items().size() != 1 || !catalog.items().getFirst().file().name().equals(optional))
+                throw new AssertionError("Login and TLS catalogs differ");
+            var entry = catalog.items().getFirst().file();
+            var stage = Files.createTempDirectory(root, "optional-download");
+            old.download(entry, stage, n -> {});
+            if (!Pack.hash(stage.resolve(optional)).equals(entry.hash()))
+                throw new AssertionError("Selected optional file unavailable");
+            Path profile = Files.createTempDirectory(root, "map-swap");
+            Path mods = Files.createDirectory(profile.resolve("mods"));
+            Path mini = mods.resolve("renamed.jar");
+            fixture(mini, "xaerominimap", "1.0");
+            String miniHash = Pack.hash(mini);
+            var removals = ModInventory.mapRemovals(mods, Set.of("xaerominimap"));
+            var swap = Installer.stage(mods, old, List.of(entry), List.of(entry), n -> {}, removals);
+            if (!Files.exists(mini)) throw new AssertionError("Map removed before installation");
+            Installer.apply(mods, swap);
+            if (Files.exists(mini) || !Pack.hash(swap.resolve("backup/renamed.jar")).equals(miniHash)
+                    || !Pack.hash(mods.resolve(optional)).equals(entry.hash()))
+                throw new AssertionError("Map swap did not preserve the old JAR");
+            if (UpdateHost.acceptReport(required, UUID.randomUUID(), "OptionalTester", SyncReport.UPDATE))
+                throw new AssertionError("Optional discrepancy did not start an update");
+            var mask = new BitSet();
+            // Report indices follow required entries even when the host listed the optional file first.
+            mask.set(mandatoryFiles.size());
+            old.reportMissing(mask);
+            var report = SyncTracker.list("OptionalTester", System.currentTimeMillis());
+            if (!report.contains(optional) || report.contains(mandatory))
+                throw new AssertionError("Wrong selected file in optional update report");
+        } finally {
+            buf.release();
+        }
+        System.out.println("PASS: optional catalog, legacy manifest, TLS download and report");
     }
 
     private static void checkLauncher(Path root, String jar, String next, String version, int port) throws Exception {
@@ -47,6 +165,54 @@ public class EarlySmoke {
             }
         }
         System.out.println("PASS: launcher preload with " + version + " metadata, backup, Xaero and recheck");
+    }
+
+    // Only the packaged mod and test classes go on this child's classpath.
+    public static final class InterruptedClient {
+        public static void main(String[] args) throws Exception {
+            Path game = Path.of(args[0]);
+            var peer = new UpdatePeer("127.0.0.1", Integer.parseInt(args[1]), args[2], "ab".repeat(32));
+            Path mods = game.resolve("mods");
+            Installer.stage(mods, peer, peer.check(mods), n -> {
+                try {
+                    Files.createFile(game.resolve("receiving"));
+                    System.in.read();
+                    throw new AssertionError("Expected forced exit");
+                } catch (java.io.IOException error) { throw new java.io.UncheckedIOException(error); }
+            });
+        }
+    }
+
+    static void crashDuringDownload(Path root, String jar, int port, String pin) throws Exception {
+        Path game = Files.createDirectory(root.resolve("crash"));
+        Path mods = Files.createDirectory(game.resolve("mods"));
+        Path user = Files.writeString(mods.resolve("notes.txt"), "untouched");
+        String cp = Path.of(jar).toAbsolutePath() + java.io.File.pathSeparator
+                + Path.of(EarlySmoke.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        var child = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
+                "-cp", cp, InterruptedClient.class.getName(), game.toString(), Integer.toString(port), pin)
+                .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        Path stage;
+        try {
+            for (int i = 0; i < 400 && child.isAlive() && !Files.exists(game.resolve("receiving")); i++)
+                Thread.sleep(50);
+            if (!Files.exists(game.resolve("receiving"))) throw new AssertionError("Child never received data");
+            try (var dirs = Files.newDirectoryStream(game, ".minezone-stage-*")) {
+                stage = dirs.iterator().next();
+            }
+            Path part = stage.resolve("custom-tab-compiler-0.4.1.jar.part");
+            long downloaded = Files.size(part);
+            BackupRetention.maintain(game);
+            if (downloaded == 0 || Files.size(part) != downloaded) throw new AssertionError("Changed active operation");
+        } finally {
+            child.destroyForcibly();
+            if (!child.waitFor(10, java.util.concurrent.TimeUnit.SECONDS)) throw new AssertionError("Child stuck");
+        }
+        BackupRetention.maintain(game);
+        BackupRetention.maintain(game);
+        if (Files.exists(stage) || !Files.readString(user).equals("untouched"))
+            throw new AssertionError("Aborted download survived restart or changed installed files");
+        System.out.println("PASS: killed active TLS download in packaged JVM, recovered twice");
     }
 
     public static void main(String[] args) throws Exception {
@@ -163,6 +329,7 @@ public class EarlySmoke {
                 if(s.getInputStream().read()!=5) throw new AssertionError();
             }
             var peer=new UpdatePeer("127.0.0.1",port,pin,token);
+            crashDuringDownload(root, args[1], port, pin);
             var needed=peer.check(mods);
             if(needed.size()!=1) throw new AssertionError();
             for(var bad : List.of(new UpdatePeer("127.0.0.1",port,"cd".repeat(32),token),
@@ -170,7 +337,20 @@ public class EarlySmoke {
                 try { bad.check(mods);throw new AssertionError(); } catch(java.io.IOException expected) {}
             }
             Path old=Files.copy(Path.of(args[0]),mods.resolve("custom-tab-compiler-0.4.0.jar"));
+            Path interrupted = Files.createDirectory(root.resolve("interrupted"));
+            Path active = Files.createDirectory(interrupted.resolve("mods"));
+            Path preserved = Files.copy(old, active.resolve(old.getFileName()));
+            try {
+                Installer.stage(active, autoPeer, needed, n -> { throw new java.util.concurrent.CancellationException(); });
+                throw new AssertionError("Cancellation ignored");
+            } catch (java.util.concurrent.CancellationException expected) {
+                try (var dirs = Files.list(interrupted)) {
+                    if (!dirs.toList().equals(List.of(active)) || Files.mismatch(old, preserved) != -1)
+                        throw new AssertionError("Interrupted transfer changed the profile or left partial downloads");
+                }
+            }
             Path stage=Installer.stage(mods,autoPeer,needed,n->{});
+            System.out.println("PASS: interrupted download cleanup and retry");
             Path other=Files.writeString(mods.resolve("unrelated-1.0.jar"),"keep");
             Installer.apply(mods,stage);
             if(Files.exists(old)||!Files.exists(other)||!peer.check(mods).isEmpty())throw new AssertionError();
@@ -220,6 +400,8 @@ public class EarlySmoke {
             for (String version : List.of("1.3.5", "1.3.6"))
                 checkLauncher(root, args[1], next, version, port);
             if (args.length == 5) PreviousUpdater.run(root, files, port, next, Path.of(args[3]), Path.of(args[4]));
+            checkOptionalCatalog(root, name, port);
+            hotReplacement(root, port);
             UpdateHost.reload(root,List.of(name));
             System.out.println("PASS: passthrough, TLS, token, manifest, SHA256, backup, update, recheck, tamper");
             Path pending=Installer.stage(mods,peer,needed,n->{});

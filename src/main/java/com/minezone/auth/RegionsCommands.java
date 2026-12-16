@@ -27,12 +27,12 @@ public final class RegionsCommands {
     public static void register(RegisterCommandsEvent e) {
         CommandDispatcher<CommandSourceStack> d = e.getDispatcher();
         d.register(Commands.literal("region")
-                .then(Commands.literal("create").requires(Regions.get()::canManage)
+                .then(Commands.literal("create").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .then(Commands.argument("name", StringArgumentType.string())
                                 .executes(ctx -> create(ctx, ""))
                                 .then(Commands.argument("color", StringArgumentType.string())
                                         .executes(ctx -> create(ctx, StringArgumentType.getString(ctx, "color"))))))
-                .then(Commands.literal("point").requires(Regions.get()::canManage)
+                .then(Commands.literal("point").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .executes(ctx -> {
                             ServerPlayer sp = ctx.getSource().getPlayerOrException();
                             return ok(ctx, Regions.get().addPoint(sp, sp.blockPosition().getX(), sp.blockPosition().getZ()));
@@ -45,7 +45,7 @@ public final class RegionsCommands {
                                                     IntegerArgumentType.getInteger(ctx, "x"),
                                                     IntegerArgumentType.getInteger(ctx, "z")));
                                         }))))
-                .then(Commands.literal("rect").requires(Regions.get()::canManage)
+                .then(Commands.literal("rect").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .then(Commands.argument("name", StringArgumentType.string())
                                 .then(Commands.argument("x1", IntegerArgumentType.integer())
                                         .then(Commands.argument("z1", IntegerArgumentType.integer())
@@ -54,11 +54,11 @@ public final class RegionsCommands {
                                                                 .executes(ctx -> rect(ctx, ""))
                                                                 .then(Commands.argument("color", StringArgumentType.string())
                                                                         .executes(ctx -> rect(ctx, StringArgumentType.getString(ctx, "color"))))))))))
-                .then(Commands.literal("done").requires(Regions.get()::canManage)
+                .then(Commands.literal("done").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .executes(ctx -> ok(ctx, Regions.get().finish(ctx.getSource().getPlayerOrException()))))
-                .then(Commands.literal("cancel").requires(Regions.get()::canManage)
+                .then(Commands.literal("cancel").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .executes(ctx -> ok(ctx, Regions.get().cancelDraft(ctx.getSource().getPlayerOrException()))))
-                .then(Commands.literal("list").requires(Regions.get()::canManage)
+                .then(Commands.literal("list").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .executes(ctx -> {
                             StringBuilder sb = new StringBuilder();
                             for (Regions.Region r : Regions.get().all()) {
@@ -75,28 +75,28 @@ public final class RegionsCommands {
                             ctx.getSource().sendSuccess(() -> Component.literal(msg), false);
                             return 1;
                         }))
-                .then(Commands.literal("delete").requires(Regions.get()::canManage)
+                .then(Commands.literal("delete").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .then(Commands.argument("name", StringArgumentType.string())
                                 .executes(ctx -> ok(ctx, Regions.get().delete(StringArgumentType.getString(ctx, "name"))))))
-                .then(Commands.literal("rename").requires(Regions.get()::canManage)
+                .then(Commands.literal("rename").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .then(Commands.argument("name", StringArgumentType.string())
                                 .then(Commands.argument("new", StringArgumentType.string())
                                         .executes(ctx -> ok(ctx, Regions.get().rename(
                                                 StringArgumentType.getString(ctx, "name"),
                                                 StringArgumentType.getString(ctx, "new")))))))
-                .then(Commands.literal("color").requires(Regions.get()::canManage)
+                .then(Commands.literal("color").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .then(Commands.argument("name", StringArgumentType.string())
                                 .then(Commands.argument("color", StringArgumentType.string())
                                         .executes(ctx -> ok(ctx, Regions.get().recolor(
                                                 StringArgumentType.getString(ctx, "name"),
                                                 StringArgumentType.getString(ctx, "color")))))))
-                .then(Commands.literal("owner").requires(Regions.get()::canManage)
+                .then(Commands.literal("owner").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .then(Commands.argument("name", StringArgumentType.string())
                                 .then(Commands.argument("nick", StringArgumentType.string())
                                         .executes(ctx -> ok(ctx, Regions.get().setOwner(
                                                 StringArgumentType.getString(ctx, "name"),
                                                 StringArgumentType.getString(ctx, "nick")))))))
-                .then(Commands.literal("citizen").requires(Regions.get()::canManage)
+                .then(Commands.literal("citizen").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .then(Commands.literal("add")
                                 .then(Commands.argument("name", StringArgumentType.string())
                                         .then(Commands.argument("nick", StringArgumentType.string())
@@ -109,7 +109,7 @@ public final class RegionsCommands {
                                                 .executes(ctx -> ok(ctx, Regions.get().citizen(
                                                         StringArgumentType.getString(ctx, "name"),
                                                         StringArgumentType.getString(ctx, "nick"), false)))))))
-                .then(Commands.literal("here").requires(Regions.get()::canManage)
+                .then(Commands.literal("here").requires(com.minezone.auth.api.MineZoneAccess::showRegionCommands)
                         .executes(ctx -> {
                             ServerPlayer sp = ctx.getSource().getPlayerOrException();
                             return here(ctx, sp.blockPosition().getX(), sp.blockPosition().getZ());
