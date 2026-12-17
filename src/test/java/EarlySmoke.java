@@ -135,6 +135,35 @@ public class EarlySmoke {
         System.out.println("PASS: optional catalog, legacy manifest, TLS download and report");
     }
 
+    private static void checkExtraCatalog(Path root, String mandatory, int port) throws Exception {
+        var dir = root.resolve("client-updates");
+        fixture(dir.resolve("appleskin-test.jar"), "appleskin", "1");
+        fixture(dir.resolve("mousetweaks-test.jar"), "mousetweaks", "1");
+        UpdateHost.reload(root, List.of("appleskin-test.jar", mandatory, "mousetweaks-test.jar"));
+        var offers = UpdateHost.loginOffers(new InetSocketAddress("127.0.0.1", port));
+        var required = offers.required();
+        var peer = new UpdatePeer("127.0.0.1", port, required.pin(), required.ticket());
+        var catalog = OptionalMods.decode(peer.optionalManifest());
+        if (!Arrays.equals(offers.optional().data(), peer.optionalManifest())
+                || catalog.items().size() != 2 || Pack.decode(peer.manifest()).size() != 1)
+            throw new AssertionError("Mixed server catalog differs from login");
+        var profile = Files.createTempDirectory(root, "extra-choice");
+        var mods = Files.createDirectory(profile.resolve("mods"));
+        var choice = new ModChoices(catalog, Set.of("appleskin"), false);
+        var install = choice.managed(List.of());
+        var stage = Installer.stage(mods, peer, install, install, n -> {});
+        Installer.apply(mods, stage);
+        if (!Files.exists(mods.resolve("appleskin-test.jar")) || Files.exists(mods.resolve("mousetweaks-test.jar")))
+            throw new AssertionError("Optional choice was ignored");
+        var removals = ModInventory.optionalRemovals(mods, catalog, choice.selected());
+        var backup = Installer.stage(mods, peer, List.of(), List.of(), n -> {}, removals);
+        if (!Files.exists(mods.resolve("appleskin-test.jar"))) throw new AssertionError("Moved before exit");
+        Installer.apply(mods, backup);
+        if (!Files.exists(backup.resolve("backup/appleskin-test.jar")) || Files.exists(mods.resolve("appleskin-test.jar")))
+            throw new AssertionError("Selected file was not backed up");
+        System.out.println("PASS: server optional extras, TLS selection, decline and confirmed backup");
+    }
+
     private static void checkLauncher(Path root, String jar, String next, String version, int port) throws Exception {
         Path profile = Files.createDirectory(root.resolve(version));
         Path mods = Files.createDirectory(profile.resolve("mods"));
@@ -401,6 +430,7 @@ public class EarlySmoke {
                 checkLauncher(root, args[1], next, version, port);
             if (args.length == 5) PreviousUpdater.run(root, files, port, next, Path.of(args[3]), Path.of(args[4]));
             checkOptionalCatalog(root, name, port);
+            checkExtraCatalog(root, name, port);
             hotReplacement(root, port);
             UpdateHost.reload(root,List.of(name));
             System.out.println("PASS: passthrough, TLS, token, manifest, SHA256, backup, update, recheck, tamper");

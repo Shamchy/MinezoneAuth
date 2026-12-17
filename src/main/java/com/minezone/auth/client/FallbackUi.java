@@ -46,7 +46,7 @@ final class FallbackUi {
         g.fill(x - 1, y - 2, x + 1, y - 1, 0xDDFFFFFF);
     }
 
-    private static void cube(GuiGraphics g, int x, int y) {
+    static void cube(GuiGraphics g, int x, int y) {
         for (int i = 0; i < 3; i++) {
             int offset = 2 * i;
             g.fill(x + 4 - offset, y + i, x + 8 + offset, y + i + 1, 0xFFB4FFE9);

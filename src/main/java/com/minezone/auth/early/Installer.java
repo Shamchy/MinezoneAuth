@@ -38,7 +38,7 @@ public final class Installer {
             var keep = manifest.stream().filter(e -> !files.contains(e)).toList();
             verify(mods,keep);
             var duplicates = ModInventory.backups(mods,manifest,files,stage);
-            ModInventory.validateMapRemovals(mods,removals,duplicates,keep,files,stage);
+            ModInventory.validateRemovals(mods,removals,duplicates,keep,files,stage);
             var backups = new ArrayList<>(duplicates);
             backups.addAll(removals);
             if (!removals.isEmpty()) Files.write(stage.resolve("remove"), Pack.encodeBackups(removals), StandardOpenOption.CREATE_NEW);
@@ -59,13 +59,19 @@ public final class Installer {
     }
 
     public static void afterExit(Path stage) throws IOException {
-        prepare(stage).getOutputStream().close();
+        // Legacy unattended callers never displayed a fixed list of backups.
+        prepare(stage, "install").getOutputStream().close();
     }
 
     public static Process prepare(Path stage) throws IOException {
+        return prepare(stage, "install-confirmed");
+    }
+
+    private static Process prepare(Path stage, String mode) throws IOException {
         for (Class<?> c : List.of(Installer.class,BackupRetention.class,DownloadJournal.class,Pack.class,Pack.Entry.class,Pack.Backup.class,UpdatePeer.class,
                 UpdatePeer.IncompleteResponseException.class,
-                ModInventory.class,ModInventory.Metadata.class,ModInventory.RequiredMapException.class)) {
+                ModInventory.class,ModInventory.Metadata.class,ModInventory.RequiredMapException.class,
+                ModInventory.RequiredOptionalModException.class)) {
             String name = c.getName().replace('.','/')+".class";
             Path path = stage.resolve(name);
             Files.createDirectories(path.getParent());
@@ -78,7 +84,7 @@ public final class Installer {
         // across exec. Only fixed shell code is evaluated, all paths stay separate argv.
         if (File.separatorChar == '/')
             command.addAll(List.of("/bin/sh", "-c", "trap '' HUP; exec \"$@\"", "minezone-install"));
-        command.addAll(List.of(java, "-cp", cp, Installer.class.getName(), "install",
+        command.addAll(List.of(java, "-cp", cp, Installer.class.getName(), mode,
                 Long.toString(ProcessHandle.current().pid())));
         Process helper = new ProcessBuilder(command).directory(stage.toFile()).redirectErrorStream(true)
                 .redirectOutput(stage.resolve("install.log").toFile()).start();
@@ -184,6 +190,10 @@ public final class Installer {
     }
 
     public static void apply(Path mods, Path stage) throws Exception {
+        apply(mods, stage, true);
+    }
+
+    private static void apply(Path mods, Path stage, boolean confirmed) throws Exception {
         var entries = Pack.decode(Files.readAllBytes(stage.resolve("index")));
         verify(stage,entries);
         var keep = Pack.decode(Files.readAllBytes(stage.resolve("keep")));
@@ -191,7 +201,7 @@ public final class Installer {
         Path selection = stage.resolve("remove");
         var removals = Files.notExists(selection,LinkOption.NOFOLLOW_LINKS) ? List.<Pack.Backup>of()
                 : Pack.decodeBackups(Files.readAllBytes(selection));
-        if (!move.containsAll(removals)) throw new IOException("Invalid map backup plan");
+        if (!move.containsAll(removals)) throw new IOException("Invalid mod backup plan");
         verify(mods,keep);
         // The launcher may add copies while the game is shutting down. Recheck ownership
         // and hashes, but never accept a changed planned backup or a newly occupied target.
@@ -199,10 +209,12 @@ public final class Installer {
         manifest.addAll(entries);
         var plannedDuplicates = move.stream().filter(entry -> !removals.contains(entry)).toList();
         var duplicates = ModInventory.backups(mods, manifest, entries, stage, plannedDuplicates);
-        ModInventory.validateMapRemovals(mods,removals,duplicates,keep,entries,stage);
+        ModInventory.validateRemovals(mods,removals,duplicates,keep,entries,stage);
         var current = new ArrayList<>(duplicates);
         current.addAll(removals);
-        if (!current.containsAll(move)) throw new IOException("File changed before installation");
+        // Never expand an interactive plan after the player has approved it.
+        if ((confirmed && current.size() != move.size()) || !new HashSet<>(current).containsAll(move))
+            throw new IOException("File changed before installation");
         // The inventory scan can take time on large packs. Check the final plan before moving anything.
         verify(stage,entries);
         verify(mods,keep);
@@ -247,14 +259,15 @@ public final class Installer {
 
     public static void main(String[] args) throws Exception {
         Path here = Path.of("").toAbsolutePath();
-        if (args.length == 2 && args[0].equals("install") && here.getFileName().toString().startsWith(".minezone-stage-")) {
+        if (args.length == 2 && (args[0].equals("install") || args[0].equals("install-confirmed"))
+                && here.getFileName().toString().startsWith(".minezone-stage-")) {
             var parent = ProcessHandle.of(Long.parseLong(args[1]));
             System.out.println("Installer ready. Waiting for game exit");
             Files.createFile(here.resolve("installer.ready"));
             ProcessBuilder restart = readRestart();
             if (parent.isPresent()) parent.get().onExit().get(1,TimeUnit.DAYS);
             System.out.println("Game exited. Verifying update");
-            apply(here.getParent().resolve("mods"),here);
+            apply(here.getParent().resolve("mods"), here, args[0].equals("install-confirmed"));
             if (restart != null) {
                 try {
                     Process game = restart.start();

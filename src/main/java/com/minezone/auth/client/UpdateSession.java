@@ -8,14 +8,20 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.multiplayer.resolver.ServerAddress;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.network.chat.Component;
+import net.neoforged.fml.ModList;
 import net.neoforged.fml.loading.FMLPaths;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.function.Function;
 
 /** Owns the pre-login connection and installer. Never links to the UI Kit at class load. */
 public final class UpdateSession {
     private final Minecraft minecraft;
     private Screen view;
+    private Object activeView;
     private Path pinFile;
     private String address;
     private boolean confirm;
@@ -26,8 +32,11 @@ public final class UpdateSession {
     private UpdatePeer peer;
     private byte[] optionalIndex;
     private Runnable editChoices;
+    private ChoiceDraft draft;
+    private StagedUpdate revised;
     private List<Pack.Entry> required = List.of();
     private java.util.Set<String> deselectedMaps = java.util.Set.of();
+    private java.util.Set<String> disabledExtras = java.util.Set.of();
     private ModChoices choices = new ModChoices(new OptionalMods(List.of()), java.util.Set.of(), false);
     private List<Pack.Entry> files = List.of();
     private List<Pack.Entry> manifest = List.of();
@@ -39,7 +48,7 @@ public final class UpdateSession {
     private String failedFile;
     private volatile long received;
     private long total;
-    private boolean busy, ready;
+    private boolean busy, ready, failed;
     private Process helper;
     private List<String> launch = List.of();
     private long restartAt;
@@ -54,6 +63,7 @@ public final class UpdateSession {
                                ServerData server, LoginOffer offer, OptionalOffer optional, int transaction) {
         if (!connection.isConnected()) return;
         Screen joining = mc.screen;
+        var pending = ChoiceMenu.takeDraft(joining);
         var screen = new UpdateSession(parent, server);
         screen.reportsEnabled = offer.supportsReports();
         Thread.startVirtualThread(() -> {
@@ -70,6 +80,7 @@ public final class UpdateSession {
                         throw new java.security.cert.CertificateException("Certificate changed for "+screen.address);
                 } else screen.confirm = true;
                 screen.required = Pack.decode(offer.index());
+                if (pending != null && optional == null) throw new UpdatePlanChangedException();
                 ChoiceMenu menu = null;
                 if (optional != null) {
                     screen.optionalIndex = optional.data();
@@ -78,28 +89,55 @@ public final class UpdateSession {
                     Path file = FMLPaths.CONFIGDIR.get().resolve("minezoneauth/optional")
                             .resolve(id + "-" + offer.pin() + ".properties");
                     var mapPlan = ChoiceMenu.preferences.read(file, catalog, net.neoforged.fml.ModList.get()::isLoaded);
+                    if (pending != null) {
+                        if (!pending.matches(file, mapPlan.choices(), screen.required))
+                            throw new UpdatePlanChangedException();
+                        screen.draft = pending;
+                        mapPlan = pending.preview(net.neoforged.fml.ModList.get()::isLoaded);
+                    }
                     screen.choices = mapPlan.choices();
                     screen.deselectedMaps = mapPlan.removals();
-                    if (ModChoices.hasMaps(catalog)) {
-                        menu = new ChoiceMenu(file, screen.choices);
-                        var firstChoice = menu;
-                        screen.editChoices = () -> firstChoice.open(mc, connection, parent, server);
-                    }
-                    if (screen.choices.prompt()) {
+                    screen.disabledExtras = mapPlan.disabled();
+                    boolean changed = ExtraSelection.needsReview(screen.choices, screen.required);
+                    menu = new ChoiceMenu(file, screen.choices, changed ? java.util.Set.of() : mapPlan.newIds());
+                    if (screen.choices.prompt() || changed) {
+                        var pendingBackups = previewPendingExtraBackups(screen.mods, catalog,
+                                screen.deselectedMaps, screen.disabledExtras, UpdateSession::loadedModFileName);
+                        var editor = screen.editor(menu, List.of(), List.of()).withPendingExtraBackups(pendingBackups);
+                        MinezoneAuth.LOGGER.info("MineZone choices: maps={}, new extras={}, saved profile={}",
+                                screen.choices.mapPrompt(), mapPlan.newIds().size(), java.nio.file.Files.isRegularFile(file));
                         mc.execute(() -> {
                             if (!connection.isConnected() || mc.screen != joining) return;
                             // The login timeout must not be a time limit for the player.
-                            connection.disconnect(Component.translatable("minezoneauth.menu.maps"));
-                            screen.editChoices.run();
+                            connection.disconnect(ChoiceMenu.title(catalog));
+                            editor.open(mc, connection, parent, server);
                         });
                         return;
                     }
                 }
-                var preferences = menu;
                 var manifest = screen.choices.managed(screen.required);
                 var files = UpdatePeer.missing(screen.mods, Pack.encode(manifest));
-                var removals = ModInventory.mapRemovals(screen.mods, screen.deselectedMaps);
-                var duplicates = ModInventory.backups(screen.mods,manifest,files,null);
+                var preferences = menu == null || menu.choices().catalog().items().isEmpty() ? null
+                        : screen.editor(menu, manifest, files);
+                // A refused backup must leave the player a route back to their choices.
+                if (preferences != null) {
+                    screen.editChoices = () -> {
+                        var original = screen.draft == null ? screen.choices : screen.draft.original();
+                        var pendingBackups = ChoiceMenu.plannedExtraBackups(screen.disabledExtras, screen.removals,
+                                UpdateSession::loadedModFileName);
+                        var editor = new ChoiceMenu(preferences.file(), original, java.util.Set.of(),
+                                screen.required, preferences.currentFiles(), pendingBackups);
+                        editor.open(mc, connection, parent, server, screen.choices);
+                    };
+                }
+                var removals = screen.plannedRemovals();
+                var duplicates = BackupPlan.preview(screen.mods, manifest, files, screen.choices.catalog());
+                boolean clean = files.isEmpty() && duplicates.isEmpty() && removals.isEmpty();
+                if (clean && pending != null) {
+                    // The final Next click is sufficient when no files need changing.
+                    if (!mc.submit(() -> connection.isConnected() && mc.screen == joining).join()) return;
+                    screen.commitDraft();
+                }
                 MinezoneAuth.LOGGER.info("MineZone sync: {} managed, {} downloads, {} duplicates known before download",
                         manifest.size(),files.size(),duplicates.size());
                 duplicates.forEach(e -> MinezoneAuth.LOGGER.info("MineZone duplicate: {}",e.name()));
@@ -107,7 +145,7 @@ public final class UpdateSession {
                     if (!connection.isConnected() || mc.screen != joining) return;
                     SyncReport report = !screen.reportsEnabled ? null : !duplicates.isEmpty()
                             ? SyncReport.DUPLICATES : files.isEmpty() ? SyncReport.CLEAN : SyncReport.UPDATE;
-                    if (files.isEmpty() && duplicates.isEmpty() && removals.isEmpty()) {
+                    if (clean) {
                         if (preferences != null) preferences.remember(connection);
                         connection.send(new net.minecraft.network.protocol.login.ServerboundCustomQueryAnswerPacket(transaction,report));
                         return;
@@ -119,10 +157,7 @@ public final class UpdateSession {
                     // Player-initiated map removal is neither a missing file nor a duplicate.
                     if (files.isEmpty() && duplicates.isEmpty()) report = null;
                     screen.total = files.stream().mapToLong(Pack.Entry::size).sum();
-                    screen.status = !removals.isEmpty()
-                            ? "Установить: "+files.size()+" • Файлов в резерв: "+removals.size()
-                            : files.isEmpty() ? "Дубликаты: "+duplicates.size()
-                            : "Скачать: "+files.size()+" ("+(screen.total+1023)/1024+" КБ) • Проверим дубликаты";
+                    screen.status = screen.summary();
                     screen.showAfterReport(mc, joining, connection, transaction, report, null);
                 });
             } catch (Exception ex) {
@@ -133,6 +168,29 @@ public final class UpdateSession {
                 });
             }
         });
+    }
+
+    // Runs on the login worker. Reuse verified hashes, including the full required set.
+    private ChoiceMenu editor(ChoiceMenu menu, List<Pack.Entry> checked, List<Pack.Entry> missing)
+            throws Exception {
+        var verified = new java.util.HashSet<>(checked);
+        var current = new java.util.HashSet<String>();
+        var download = new java.util.HashSet<>(missing);
+        for (var entry : checked) if (!download.contains(entry)) current.add(entry.name());
+        if (checked.isEmpty()) {
+            var needed = UpdatePeer.missing(mods, Pack.encode(required));
+            for (var entry : required) if (!needed.contains(entry)) current.add(entry.name());
+        }
+        for (var item : choices.catalog().items()) {
+            if (verified.contains(item.file())) continue;
+            try {
+                if (UpdatePeer.current(mods, item.file())) current.add(item.file().name());
+            } catch (java.io.IOException unreadable) {
+                // An unselected file must not prevent login. Selected files are checked again before staging.
+                MinezoneAuth.LOGGER.debug("Could not verify optional file {}", item.file().name(), unreadable);
+            }
+        }
+        return new ChoiceMenu(menu.file(), choices, menu.newIds(), required, java.util.Set.copyOf(current));
     }
 
     private void showAfterReport(Minecraft mc, Screen joining, net.minecraft.network.Connection connection,
@@ -148,6 +206,53 @@ public final class UpdateSession {
                 net.minecraft.network.PacketSendListener.thenRun(() -> mc.execute(show)));
     }
 
+    private List<Pack.Backup> plannedRemovals() throws java.io.IOException {
+        return plannedRemovals(mods, choices.catalog(), deselectedMaps, disabledExtras);
+    }
+
+    private static List<Pack.Backup> plannedRemovals(Path mods, OptionalMods catalog, Set<String> deselectedMaps,
+                                                     Set<String> disabledExtras) throws java.io.IOException {
+        var maps = ModInventory.mapRemovals(mods, deselectedMaps);
+        var planned = new ArrayList<>(maps);
+        planned.addAll(ModInventory.optionalChoiceBackups(mods, catalog, disabledExtras, maps));
+        return List.copyOf(planned);
+    }
+
+    static Set<String> previewPendingExtraBackups(Path mods, OptionalMods catalog, Set<String> deselectedMaps,
+                                                  Set<String> disabledExtras, Function<String, String> loadedFileName) {
+        if (disabledExtras.isEmpty()) return Set.of();
+        try {
+            return ChoiceMenu.plannedExtraBackups(disabledExtras,
+                    plannedRemovals(mods, catalog, deselectedMaps, disabledExtras), loadedFileName);
+        } catch (java.io.IOException unreadable) {
+            // The player can correct the selection even when the profile cannot be safely backed up.
+            MinezoneAuth.LOGGER.debug("Could not preview optional mod backups", unreadable);
+            return Set.of();
+        }
+    }
+
+    private static String loadedModFileName(String modId) {
+        var mod = ModList.get().getModFileById(modId);
+        var name = mod == null ? null : mod.getFile().getFilePath().getFileName();
+        return name == null ? null : name.toString();
+    }
+
+    private void commitDraft() throws java.io.IOException {
+        if (draft == null) return;
+        var installed = net.neoforged.fml.ModList.get();
+        if (!draft.commit(ChoiceMenu.preferences, disabledExtras, deselectedMaps, installed::isLoaded))
+            throw new UpdatePlanChangedException();
+        draft = null;
+    }
+
+    private String summary() {
+        var format = java.text.NumberFormat.getNumberInstance(java.util.Locale.forLanguageTag(
+                minecraft.getLanguageManager().getSelected().replace('_', '-')));
+        format.setMaximumFractionDigits(1);
+        return Component.translatable("minezoneauth.update.plan", files.size(),
+                OptionalModsScreen.fileSize(total, format), removals.size() + duplicates.size()).getString();
+    }
+
     private void reportFailure() {
         if (reportsEnabled && peer != null && (!files.isEmpty() || !duplicates.isEmpty())) {
             Thread.startVirtualThread(() -> {
@@ -159,17 +264,26 @@ public final class UpdateSession {
 
     private void fail(Exception ex) {
         reportFailure();
+        failed = true;
         MinezoneAuth.LOGGER.error("Minezone update failed",ex);
         if (view != null && minecraft.screen != view) return;
         busy = false;
         confirm = false;
-        status = "Ошибка обновления. Подробности в latest.log";
+        revised = null;
+        status = Component.translatable("minezoneauth.update.failed").getString();
         failedFile = null;
         connectionFailure = null;
         certificateRejected = false;
+        if (ex instanceof ModInventory.RequiredOptionalModException conflict)
+            status = Component.translatable("minezoneauth.selection.required", conflict.modId).getString();
+        if (ex instanceof com.minezone.auth.early.ReplacementDependencies.Conflict conflict) {
+            status = Component.translatable("minezoneauth.selection.version_conflict", conflict.library).getString();
+            connectionFailure = Component.translatable("minezoneauth.selection.required_range",
+                    conflict.consumer, conflict.library, conflict.range, conflict.replacement);
+        }
         if (ex instanceof ModInventory.RequiredMapException conflict)
-            status = "jmi".equals(conflict.mapId) ? "Другому моду нужен JMI. Оставьте JourneyMap."
-                    : "Другому моду нужна карта " + conflict.mapId + ". Выберите её.";
+            status = Component.translatable("minezoneauth.update.required_map",
+                    "jmi".equals(conflict.mapId) ? "JourneyMap + JMI" : conflict.mapId).getString();
         if (ex instanceof UpdatePeer.IncompleteResponseException incomplete) {
             connectionFailure = Component.translatable("minezoneauth.update.interrupted");
             failedFile = incomplete.fileName();
@@ -191,6 +305,7 @@ public final class UpdateSession {
     }
 
     private void download() {
+        if (busy || confirm || ready || minecraft.screen != view) return;
         busy = true;
         received = 0;
         present();
@@ -200,8 +315,8 @@ public final class UpdateSession {
                 if (!Pack.decode(actual).equals(required)
                         || (optionalIndex != null && !java.util.Arrays.equals(optionalIndex, peer.optionalManifest()))
                         || !UpdatePeer.missing(mods, Pack.encode(manifest)).equals(files)
-                        || !ModInventory.mapRemovals(mods, deselectedMaps).equals(removals)
-                        || !ModInventory.backups(mods,manifest,files,null).equals(duplicates))
+                        || !plannedRemovals().equals(removals)
+                        || !BackupPlan.same(duplicates, BackupPlan.preview(mods, manifest, files, choices.catalog())))
                     throw new UpdatePlanChangedException();
                 if (reportsEnabled && !files.isEmpty()) {
                     var bits = choices.missingMask(required, files);
@@ -209,23 +324,53 @@ public final class UpdateSession {
                     catch (Exception ignored) { MinezoneAuth.LOGGER.debug("MineZone file report unavailable"); }
                 }
                 Path stage = Installer.stage(mods,peer,manifest,files,n -> received += n,removals);
-                var backups = Pack.decodeBackups(java.nio.file.Files.readAllBytes(stage.resolve("move")));
-                MinezoneAuth.LOGGER.info("MineZone ready: {} downloads, {} files to back up", files.size(), backups.size());
-                java.nio.file.Files.createDirectories(pinFile.getParent());
-                if (java.nio.file.Files.notExists(pinFile))
-                    java.nio.file.Files.writeString(pinFile,peer.pin(),java.nio.file.StandardOpenOption.CREATE_NEW);
-                if (!java.nio.file.Files.readString(pinFile).trim().equals(peer.pin()))
-                    throw new java.security.cert.CertificateException("Certificate changed");
+                var staged = StagedUpdate.read(stage, files, manifest, removals);
+                var expected = new ArrayList<>(duplicates);
+                expected.addAll(removals);
                 minecraft.execute(() -> {
-                    if (view != null && minecraft.screen != view) return;
-                    Thread.startVirtualThread(() -> {
-                        try {
-                            Process prepared = Installer.prepare(stage);
-                            minecraft.execute(() -> showReady(prepared, backups));
-                        } catch (Exception ex) { minecraft.execute(() -> fail(ex)); }
-                    });
+                    if (minecraft.screen != view) {
+                        Thread.startVirtualThread(staged::discard);
+                        return;
+                    }
+                    if (staged.needsConsent(expected)) {
+                        revised = staged;
+                        busy = false;
+                        status = Component.translatable("minezoneauth.update.revised", staged.backups().size()).getString();
+                        present();
+                    } else prepare(staged);
                 });
             } catch (Exception ex) { minecraft.execute(() -> fail(ex)); }
+        });
+    }
+
+    private void prepare(StagedUpdate staged) {
+        if (minecraft.screen != view || confirm || ready) return;
+        if (revised == null && !busy) return;
+        if (revised != null) {
+            if (revised != staged || busy) return;
+            busy = true;
+            present();
+        }
+        Thread.startVirtualThread(() -> {
+            try {
+                if (!staged.unchanged(mods, manifest, files, plannedRemovals())) throw new UpdatePlanChangedException();
+                com.minezone.auth.early.ReplacementDependencies.check(mods, staged.path(), staged.files(), staged.backups());
+                Files.createDirectories(pinFile.getParent());
+                if (Files.notExists(pinFile))
+                    Files.writeString(pinFile, peer.pin(), java.nio.file.StandardOpenOption.CREATE_NEW);
+                if (!Files.readString(pinFile).trim().equals(peer.pin()))
+                    throw new java.security.cert.CertificateException("Certificate changed");
+                if (!minecraft.submit(() -> minecraft.screen == view).join()) {
+                    staged.discard();
+                    return;
+                }
+                commitDraft();
+                Process prepared = Installer.prepare(staged.path());
+                minecraft.execute(() -> showReady(prepared, staged.backups()));
+            } catch (Exception ex) {
+                staged.discard();
+                minecraft.execute(() -> fail(ex));
+            }
         });
     }
 
@@ -236,6 +381,7 @@ public final class UpdateSession {
             return;
         }
         try {
+            revised = null;
             helper = prepared;
             duplicates = backups;
             removals = List.of();
@@ -243,7 +389,7 @@ public final class UpdateSession {
             restartAt = System.nanoTime()+7_000_000_000L;
             busy = false;
             ready = true;
-            status = "Закройте игру для установки обновлений";
+            status = Component.translatable("minezoneauth.update.close").getString();
             present();
         } catch (Exception ex) {
             prepared.destroyForcibly();
@@ -256,7 +402,7 @@ public final class UpdateSession {
     private void tick() {
         if (!ready || launch.isEmpty() || helper == null) return;
         long remaining = restartAt - System.nanoTime();
-        status = "Игра закроется через "+Math.max(0,(remaining+999_999_999L)/1_000_000_000L)+" с для установки";
+        status = Component.translatable("minezoneauth.update.countdown", Math.max(0,(remaining+999_999_999L)/1_000_000_000L)).getString();
         if (remaining <= 0) finish(true);
     }
 
@@ -264,7 +410,7 @@ public final class UpdateSession {
         if (helper == null) return;
         if (!helper.isAlive()) {
             reportFailure();
-            status = "Установщик остановился. Проверь install.log";
+            status = Component.translatable("minezoneauth.update.installer_stopped").getString();
             ready = false;
             files = List.of();
             duplicates = List.of();
@@ -283,19 +429,25 @@ public final class UpdateSession {
     }
     private Component statusLine() {
         if (!busy) return connectionFailure == null ? Component.literal(status) : connectionFailure;
-        return Component.literal(total == 0 ? "Проверка файлов…" : "Загрузка  " + received * 100 / total + "%");
+        return total == 0 || received == total ? Component.translatable("minezoneauth.update.checking")
+                : Component.translatable("minezoneauth.update.progress", received * 100 / total);
     }
 
     private void present() {
         var lines = new java.util.ArrayList<Component>();
+        var icons = new java.util.HashMap<Integer, net.minecraft.resources.ResourceLocation>();
+        var metadata = new java.util.HashMap<Integer, List<String>>();
+        int firstFile = 0;
         Runnable primary = null;
         Runnable secondary = null;
         Component action = Component.empty();
-        Component cancel = Component.literal(ready ? "Выйти без перезапуска" : "Назад");
+        Component cancel = Component.translatable(ready ? "minezoneauth.update.exit" : "gui.back");
         if (!busy) {
             secondary = ready ? () -> finish(false) : () -> minecraft.setScreen(parent);
-            if (!ready && !confirm && connectionFailure == null && editChoices != null) {
-                cancel = Component.translatable("minezoneauth.menu.maps");
+            if (!ready && !confirm && connectionFailure == null && editChoices != null
+                    && (draft != null || failed || !removals.isEmpty()
+                        || files.stream().anyMatch(file -> !required.contains(file)))) {
+                cancel = ChoiceMenu.title(choices.catalog());
                 secondary = editChoices;
             }
             if (connectionFailure != null) {
@@ -312,29 +464,86 @@ public final class UpdateSession {
                 lines.add(Component.literal(peer.pin().substring(0,32)));
                 lines.add(Component.literal(peer.pin().substring(32)));
                 action = Component.translatable("minezoneauth.trust");
-                primary = () -> { confirm = false; present(); };
+                primary = () -> {
+                    confirm = false;
+                    present();
+                };
+            } else if (revised != null) {
+                var pendingStage = revised;
+                action = Component.translatable("minezoneauth.update.accept_revised");
+                cancel = Component.translatable("gui.cancel");
+                primary = () -> prepare(pendingStage);
+                secondary = () -> {
+                    if (busy || revised != pendingStage) return;
+                    revised = null;
+                    minecraft.setScreen(parent);
+                    Thread.startVirtualThread(pendingStage::discard);
+                };
+                lines.add(Component.translatable("minezoneauth.update.check_backup"));
+                firstFile = 1;
+                for (var file : pendingStage.backups()) {
+                    boolean known = duplicates.contains(file) || removals.contains(file);
+                    addFile(lines, icons, "backup", (known ? "" : "+ ") + file.name());
+                }
+                for (var old : duplicates) {
+                    if (pendingStage.backups().stream().noneMatch(file -> file.name().equals(old.name())))
+                        addFile(lines, icons, "unchanged", old.name());
+                }
+                for (var file : files) addFile(lines, icons, "install", file.name());
             } else {
                 if (ready) {
-                    lines.add(Component.literal("К установке: "+files.size()+" • В резерв: "+duplicates.size()));
+                    lines.add(Component.translatable("minezoneauth.update.summary", files.size(), duplicates.size()));
                     if (!launch.isEmpty()) {
-                        action = Component.literal("Перезапустить сейчас");
+                        action = Component.translatable("minezoneauth.update.restart");
                         primary = () -> finish(true);
                     }
                 } else if (!files.isEmpty() || !duplicates.isEmpty() || !removals.isEmpty()) {
-                    if (!files.isEmpty()) lines.add(Component.literal("Замена файлов начнётся после выхода из игры"));
-                    action = Component.literal(files.isEmpty() ? "Убрать в резервную копию" : "Обновить и сохранить копии");
+                    if (failed) lines.add(Component.literal(summary()));
+                    else if (!duplicates.isEmpty() || !removals.isEmpty())
+                        lines.add(Component.translatable("minezoneauth.update.after_exit"));
+                    if (files.isEmpty()) action = Component.translatable("minezoneauth.update.backup_only");
+                    else if (duplicates.isEmpty() && removals.isEmpty())
+                        action = Component.translatable("minezoneauth.update.download");
+                    else action = Component.translatable("minezoneauth.update.with_backup");
                     primary = this::download;
                 }
-                for (var file : files)
-                    lines.add(Component.literal((ready ? "Установить: " : "Скачать: ")+file.name()));
-                for (var file : removals) lines.add(Component.literal("В резерв: "+file.name()));
-                for (var file : duplicates) lines.add(Component.literal("В резерв: "+file.name()));
+                firstFile = lines.size();
+                var locale = java.util.Locale.forLanguageTag(minecraft.getLanguageManager().getSelected().replace('_', '-'));
+                var rows = UpdateRows.downloads(files, choices);
+                for (var file : removals) rows.add(UpdateRows.backup(file));
+                for (var file : duplicates) rows.add(UpdateRows.backup(file));
+                for (var row : rows) {
+                    metadata.put(lines.size(), row.metadata(locale));
+                    addFile(lines, icons, row.group().equals("backup") ? "backup" : ready ? "install" : "fetch", row.file());
+                }
             }
         }
+        // An old screen must not submit a second action after navigation or a retry.
+        var token = new Object();
+        activeView = token;
         var model = new UpdateViews.Model(
-                Component.literal("MineZone  /  Обновление сборки"), this::statusLine,
+                Component.translatable("minezoneauth.update.title"), this::statusLine,
                 () -> busy && total > 0 ? (double)received / total : -1,
-                List.copyOf(lines), List.of(action, cancel), primary, secondary, this::tick, busy || ready);
-        UpdateViews.open(minecraft, model, screen -> view = screen);
+                List.copyOf(lines), List.of(action, cancel), guard(token, primary), guard(token, secondary),
+                this::tick, busy || ready,
+                java.util.Map.copyOf(icons), firstFile);
+        UpdateViews.open(minecraft, model, screen -> view = screen, java.util.Map.copyOf(metadata));
+    }
+
+    private Runnable guard(Object token, Runnable action) {
+        if (action == null) return null;
+        return () -> {
+            if (activeView == token && minecraft.screen == view) {
+                activeView = null;
+                action.run();
+            }
+        };
+    }
+
+    private static void addFile(List<Component> lines, java.util.Map<Integer, net.minecraft.resources.ResourceLocation> icons,
+                                String action, String filename) {
+        var icon = ModIcons.forFile(filename);
+        if (icon != null) icons.put(lines.size(), icon);
+        lines.add(Component.translatable("minezoneauth.update." + action, filename));
     }
 }

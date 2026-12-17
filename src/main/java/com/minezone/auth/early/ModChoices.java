@@ -19,7 +19,55 @@ public record ModChoices(OptionalMods catalog, Set<String> selected, boolean map
     }
 
     public static boolean hasExtras(OptionalMods catalog) {
-        return catalog.items().stream().anyMatch(item -> !MAP_IDS.contains(item.id()));
+        return catalog.items().stream().anyMatch(item -> extra(item.id()));
+    }
+
+    private static boolean extra(String id) {
+        return !MAP_IDS.contains(id) && !id.equals("jmi");
+    }
+
+    public List<OptionalMods.Item> extras() {
+        return catalog.items().stream().filter(item -> extra(item.id())).toList();
+    }
+
+    public Set<String> extraIds() {
+        return selected.stream().filter(ModChoices::extra)
+                .collect(java.util.stream.Collectors.toUnmodifiableSet());
+    }
+
+    /** Never enable a map implicitly through an optional add-on. */
+    public boolean canToggleExtra(String id) {
+        var bundle = mapBundle(maps());
+        var needs = catalog.resolve(Set.of(id));
+        return extra(id) && needs.contains(id) && !bundle.contains(id)
+                && needs.stream().filter(dep -> !extra(dep)).allMatch(bundle::contains);
+    }
+
+    public Set<String> toggleExtra(Set<String> enabled, String id) {
+        if (!canToggleExtra(id)) return Set.copyOf(enabled);
+        var next = new HashSet<>(enabled);
+        if (!next.remove(id)) next.add(id);
+        else {
+            // Remove dependent choices as well, even for chains and cycles.
+            Set<String> blocked = new HashSet<>(Set.of(id));
+            while (blocked.addAll(catalog.items().stream()
+                    .filter(item -> !Collections.disjoint(item.requires(), blocked))
+                    .map(OptionalMods.Item::id).toList())) { /* until stable */ }
+            next.removeAll(blocked);
+        }
+        return combine(maps(), next).extraIds();
+    }
+
+    public ModChoices combine(Set<String> maps, Set<String> extras) {
+        var bundle = mapBundle(maps);
+        var enabled = new HashSet<>(bundle);
+        // Drop add-ons incompatible with the new map while preserving independent choices.
+        for (var id : extras) {
+            if (!extra(id)) continue;
+            var needs = catalog.resolve(Set.of(id));
+            if (needs.stream().filter(dep -> !extra(dep)).allMatch(bundle::contains)) enabled.addAll(needs);
+        }
+        return new ModChoices(catalog, enabled, false);
     }
 
     public Set<String> maps() {
@@ -42,6 +90,7 @@ public record ModChoices(OptionalMods catalog, Set<String> selected, boolean map
 
     // Previous preferences meant "do not update", never permission to remove a JAR.
     private static final String MAP_CHOICE = "minezone.mapSelection.v1";
+    private static final String EXTRAS_CHOICE = "minezone.extrasSelection.v1";
     public static final Set<String> MAP_IDS = Set.of("journeymap", "xaerominimap", "xaeroworldmap");
 
     public ModChoices {
@@ -87,30 +136,29 @@ public record ModChoices(OptionalMods catalog, Set<String> selected, boolean map
                                    boolean mapsOnly) throws IOException {
         var known = preferences(file);
         var chosen = new HashSet<String>();
-        boolean maps = false, extras = false;
+        boolean maps = false;
+        boolean firstExtras = !mapsOnly && hasExtras(catalog)
+                && !"true".equals(known.getProperty(EXTRAS_CHOICE));
         for (var item : catalog.items()) {
-            if (mapsOnly && !MAP_IDS.contains(item.id())) continue;
+            if (item.id().equals("jmi") || mapsOnly && !MAP_IDS.contains(item.id())) continue;
             boolean legacyMap = MAP_IDS.contains(item.id()) && !"true".equals(known.getProperty(MAP_CHOICE));
             String value = legacyMap ? "" : known.getProperty(item.id(), "");
             if ("true".equals(value)) chosen.add(item.id());
             else if (!"false".equals(value)) {
-                if (MAP_IDS.contains(item.id())) maps = true;
-                else extras = true;
-                if (installed.test(item.id())) chosen.add(item.id());
+                boolean map = MAP_IDS.contains(item.id());
+                if (map) maps = true;
+                if ((map || firstExtras) && installed.test(item.id())) chosen.add(item.id());
             }
         }
-        var resolved = catalog.resolve(chosen);
-        if (mapsOnly) {
-            var state = new ModChoices(catalog, chosen, maps || !validMaps(catalog, chosen), false);
-            if (state.mapPrompt()) return state;
-            return new ModChoices(catalog, state.mapBundle(chosen), false);
-        }
-        for (String id : resolved) {
-            if (chosen.contains(id)) continue;
-            if (MAP_IDS.contains(id)) maps = true;
-            else extras = true;
-        }
-        return new ModChoices(catalog, resolved, maps || !validMaps(catalog, resolved), extras);
+        var state = new ModChoices(catalog, chosen, maps || !validMaps(catalog, chosen), firstExtras);
+        if (state.mapPrompt()) return state;
+        var resolved = catalog.resolve(state.maps());
+        if (!validMaps(catalog, resolved) || resolved.stream().anyMatch(id -> MAP_IDS.contains(id) && !chosen.contains(id)))
+            return new ModChoices(catalog, resolved, true, firstExtras);
+        var combined = state.combine(state.maps(), state.extraIds());
+        // New dependencies must be visible before they join the managed set.
+        return new ModChoices(catalog, combined.selected(), false,
+                firstExtras || !mapsOnly && !combined.extraIds().equals(state.extraIds()));
     }
 
     private Set<String> checkedSelection() {
@@ -119,29 +167,66 @@ public record ModChoices(OptionalMods catalog, Set<String> selected, boolean map
         return enabled;
     }
 
-    public void save(Path file) throws IOException { save(file, false); }
+    private static final String BACKUP = "minezone.backup.";
 
-    public void saveMaps(Path file) throws IOException { save(file, true); }
+    public record Review(Set<String> offered, Set<String> disabled) {}
 
-    private void save(Path file, boolean mapsOnly) throws IOException {
+    public Review review(Path file, Predicate<String> installed) throws IOException {
+        var known = preferences(file);
+        boolean firstExtras = !"true".equals(known.getProperty(EXTRAS_CHOICE));
+        var offered = new HashSet<String>();
+        var disabled = new HashSet<String>();
+        for (var item : extras()) {
+            String id = item.id();
+            String value = known.getProperty(id);
+            if (firstExtras || "true".equals(value) != selected.contains(id)) offered.add(id);
+            if ("false".equals(value) && !selected.contains(id) && installed.test(id)
+                    && "true".equals(known.getProperty(BACKUP + id))) disabled.add(id);
+        }
+        return new Review(Set.copyOf(offered), Set.copyOf(disabled));
+    }
+
+    public void save(Path file) throws IOException { save(file, false, Set.of(), false); }
+
+    public void save(Path file, Set<String> disabled) throws IOException { save(file, false, disabled, true); }
+
+    public void saveMaps(Path file) throws IOException { save(file, true, Set.of(), false); }
+
+    private void save(Path file, boolean mapsOnly, Set<String> disabled, boolean retainMissingMaps) throws IOException {
         var enabled = checkedSelection();
         Files.createDirectories(file.getParent());
         var temporary = Files.createTempFile(file.getParent(), "optional-", ".tmp");
         try {
             var values = new StringBuilder(MAP_CHOICE + "=true\n");
-            if (mapsOnly) {
-                // Retain old opt-ins for future editions without applying them now.
-                var previous = preferences(file);
-                for (String id : new TreeSet<>(previous.stringPropertyNames())) {
-                    if (MAP_IDS.contains(id) || id.equals("jmi") || !id.matches("[a-z][a-z0-9_]{1,63}")) continue;
-                    String value = previous.getProperty(id);
-                    if ("true".equals(value) || "false".equals(value))
-                        values.append(id).append('=').append(value).append('\n');
+            var previous = preferences(file);
+            if ((!mapsOnly && hasExtras(catalog)) || "true".equals(previous.getProperty(EXTRAS_CHOICE)))
+                values.append(EXTRAS_CHOICE).append("=true\n");
+            // Keep preferences for extras temporarily absent from this server.
+            var offered = new HashSet<String>();
+            for (var item : catalog.items()) {
+                if (!mapsOnly || !extra(item.id())) offered.add(item.id());
+            }
+            for (String id : new TreeSet<>(previous.stringPropertyNames())) {
+                if (id.startsWith(BACKUP)) {
+                    String mod = id.substring(BACKUP.length());
+                    if (!offered.contains(mod) && mod.matches("[a-z][a-z0-9_]{1,63}")
+                            && "true".equals(previous.getProperty(id)))
+                        values.append(id).append("=true\n");
+                    continue;
                 }
+                if ((!retainMissingMaps && !extra(id)) || offered.contains(id)
+                        || !id.matches("[a-z][a-z0-9_]{1,63}")) continue;
+                String value = previous.getProperty(id);
+                if ("true".equals(value) || "false".equals(value))
+                    values.append(id).append('=').append(value).append('\n');
             }
             for (var item : catalog.items()) {
                 if (!mapsOnly || MAP_IDS.contains(item.id()) || item.id().equals("jmi"))
                     values.append(item.id()).append('=').append(enabled.contains(item.id())).append('\n');
+            }
+            for (var item : extras()) {
+                if (disabled.contains(item.id()) && !enabled.contains(item.id()))
+                    values.append(BACKUP).append(item.id()).append("=true\n");
             }
             Files.writeString(temporary, values, StandardCharsets.US_ASCII);
             try {

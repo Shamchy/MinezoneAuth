@@ -1,15 +1,23 @@
 package com.minezone.auth.client;
 
 import com.minezone.auth.early.ModChoices;
+import com.minezone.auth.early.ModInventory;
 import com.minezone.auth.early.OptionalMods;
 import com.minezone.auth.early.Pack;
+import com.minezone.auth.early.UpdatePeer;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.jar.JarEntry;
+import java.util.jar.JarOutputStream;
 
 import static org.junit.Assert.*;
 
@@ -91,26 +99,157 @@ public class MapChoicePreferencesTest {
         assertFalse(ChoiceMenu.needsRestart(new ModChoices(journeyOnly, Set.of(), false), Set.of(), xaero::contains));
     }
 
-    @Test public void bothLoadedSwitchInEitherDirectionWithoutRemovingMapsOrJmi() throws Exception {
-        var items = new java.util.ArrayList<>(catalog.items());
-        items.add(new OptionalMods.Item("jmi", "JMI", new Pack.Entry("jmi.jar", 1, "1".repeat(64)), List.of("journeymap")));
-        var full = new OptionalMods(items);
-        var file = temporary.getRoot().toPath().resolve("dual.properties");
-        var current = ModChoices.readMaps(file, full, id -> true);
+    @Test public void bothLoadedStillRequireAnExplicitFirstChoice() throws Exception {
+        var file = temporary.getRoot().toPath().resolve("unconfigured.properties");
+        var current = ModChoices.readMaps(file, catalog, ModChoices.MAP_IDS::contains);
         assertTrue(current.mapPrompt());
-        assertEquals(MapPresentation.UNMANAGED, MapPresentation.of(current, id -> true));
-        for (var selected : List.of(journey, xaero, journey, xaero)) {
-            assertFalse(ChoiceMenu.needsRestart(current, selected, id -> true));
-            var next = new ModChoices(full, current.mapBundle(selected), false);
-            session.save(file, current, next, false);
-            var login = new MapChoicePreferences().read(file, full, id -> true);
+        assertEquals(MapPresentation.UNMANAGED, MapPresentation.of(current, ModChoices.MAP_IDS::contains));
+        assertThrows(IllegalArgumentException.class, () -> current.saveMaps(file));
+        assertFalse(Files.exists(file));
+    }
+
+    @Test public void installingXaeroKeepsJourneyMapAndJmi() throws Exception {
+        installAndSwitch(Set.of("journeymap", "jmi"), xaero);
+    }
+
+    @Test public void installingJourneyMapAndJmiKeepsBothXaeroMods() throws Exception {
+        installAndSwitch(xaero, Set.of("journeymap", "jmi"));
+    }
+
+    @Test public void installingEitherMapKeepsTheOtherWhenJmiIsNotOffered() throws Exception {
+        installAndSwitch(journey, xaero);
+        installAndSwitch(xaero, journey);
+    }
+
+    @Test public void choosingTheFirstMapOnACleanClientOnlyOffersThatBundle() throws Exception {
+        var file = temporary.getRoot().toPath().resolve("first-map.properties");
+        var mods = temporary.newFolder().toPath();
+        var original = session.read(file, catalog, id -> false).choices();
+        assertTrue(original.mapPrompt());
+        assertEquals(ChoiceMenu.Step.DOWNLOAD, ChoiceMenu.nextStep(original, xaero, id -> false, id -> true));
+
+        var selection = new ModChoices(catalog, original.mapBundle(xaero), false);
+        session.save(file, original, selection, false);
+        var login = session.read(file, catalog, id -> false);
+        assertFalse(login.choices().mapPrompt());
+        assertEquals(catalog.selected(xaero), downloads(mods, login.choices()));
+    }
+
+    private void installAndSwitch(Set<String> initial, Set<String> additional) throws Exception {
+        var root = temporary.newFolder().toPath();
+        var mods = Files.createDirectory(root.resolve("mods"));
+        var offered = Files.createDirectory(root.resolve("offered"));
+        var file = root.resolve("dual.properties");
+        var both = new HashSet<>(initial);
+        both.addAll(additional);
+        var items = new ArrayList<OptionalMods.Item>();
+        for (String id : both) {
+            var name = id + ".jar";
+            var source = jar(offered.resolve(name), id);
+            var entry = new Pack.Entry(name, Files.size(source), Pack.hash(source));
+            var requires = id.equals("jmi") ? List.of("journeymap") : List.<String>of();
+            items.add(new OptionalMods.Item(id, id, entry, requires));
+            if (initial.contains(id)) Files.copy(source, mods.resolve(name));
+        }
+        var full = new OptionalMods(items);
+        var current = new ModChoices(full, initial, false);
+        current.saveMaps(file);
+        var additionalMaps = new ModChoices(full, additional, false).maps();
+        assertEquals(ChoiceMenu.Step.DOWNLOAD, ChoiceMenu.nextStep(current, additionalMaps,
+                initial::contains, id -> !initial.contains(id)));
+
+        var next = new ModChoices(full, current.mapBundle(additionalMaps), false);
+        session.save(file, current, next, true);
+        var deferred = session.read(file, full, initial::contains);
+        assertEquals(current, deferred.choices());
+        assertTrue(deferred.removals().isEmpty());
+        assertTrue(downloads(mods, deferred.choices()).isEmpty());
+        assertEquals(next, new MapChoicePreferences().read(file, full, initial::contains).choices());
+
+        session.save(file, current, next, false);
+        var install = session.read(file, full, initial::contains);
+        assertEquals(additional, install.choices().selected());
+        var downloads = downloads(mods, install.choices());
+        assertEquals(full.selected(additional), downloads);
+        assertTrue("Installing a second map must not move the active map to backup", install.removals().isEmpty());
+        assertTrue(ModInventory.mapRemovals(mods, install.removals()).isEmpty());
+        assertTrue(ModInventory.backups(mods, next.managed(List.of()), downloads, offered).isEmpty());
+        assertEquals(initial.size(), ModInventory.mapRemovals(mods, ModChoices.MAP_IDS).size());
+        for (var entry : downloads) Files.copy(offered.resolve(entry.name()), mods.resolve(entry.name()));
+        assertEquals(ChoiceMenu.Step.RESTART, ChoiceMenu.nextStep(next, additionalMaps,
+                initial::contains, id -> false));
+
+        // One fresh launch loads both families. Subsequent choices reuse this session.
+        var restarted = new MapChoicePreferences();
+        current = restarted.read(file, full, both::contains).choices();
+        assertEquals(next, current);
+        for (var selected : List.of(initial, additional)) {
+            var maps = new ModChoices(full, selected, false).maps();
+            assertEquals(ChoiceMenu.Step.SAVE, ChoiceMenu.nextStep(current, maps, both::contains, id -> false));
+            next = new ModChoices(full, current.mapBundle(maps), false);
+            restarted.save(file, current, next, false);
+            var login = restarted.read(file, full, both::contains);
             assertEquals(next, login.choices());
-            assertEquals(selected.equals(journey), next.selected().contains("jmi"));
+            assertEquals(selected, login.choices().selected());
             assertTrue(login.removals().isEmpty());
-            assertEquals(selected.equals(journey) ? MapPresentation.JOURNEY : MapPresentation.XAERO,
-                    MapPresentation.of(login.choices(), id -> true));
+            assertTrue(downloads(mods, login.choices()).isEmpty());
+            assertEquals(maps.equals(journey) ? MapPresentation.JOURNEY : MapPresentation.XAERO,
+                    MapPresentation.of(login.choices(), both::contains));
             current = next;
         }
+    }
+
+    private static Path jar(Path path, String id) throws Exception {
+        String descriptor = "[[mods]]\nmodId=\"" + id + "\"\nversion=\"1\"\n";
+        if (id.equals("jmi"))
+            descriptor += "[[dependencies.jmi]]\nmodId=\"journeymap\"\ntype=\"required\"\nside=\"CLIENT\"\n";
+        try (var out = new JarOutputStream(Files.newOutputStream(path))) {
+            out.putNextEntry(new JarEntry("META-INF/neoforge.mods.toml"));
+            out.write(descriptor.getBytes(StandardCharsets.UTF_8));
+        }
+        return path;
+    }
+
+    @Test public void addingJourneyKeepsAnOlderPartialXaeroUntilThePlayerCompletesIt() throws Exception {
+        for (String component : xaero) {
+            var root = temporary.newFolder().toPath();
+            var mods = Files.createDirectory(root.resolve("mods"));
+            jar(mods.resolve("previous.jar"), component);
+            var file = root.resolve("choice.properties");
+            var selected = new ModChoices(catalog, journey, false);
+            selected.saveMaps(file);
+            var plan = session.read(file, catalog, component::equals);
+            assertTrue(ModInventory.mapRemovals(mods, plan.removals()).isEmpty());
+            assertEquals(catalog.selected(journey), downloads(mods, plan.choices()));
+            var after = Set.of("journeymap", component);
+            assertFalse(MapChoicePreferences.bothAvailable(catalog, after::contains));
+            assertEquals(MapPresentation.JOURNEY, MapPresentation.of(selected, after::contains));
+            assertEquals(ChoiceMenu.Step.SAVE, ChoiceMenu.nextStep(selected, journey,
+                    after::contains, id -> !after.contains(id)));
+            assertEquals(ChoiceMenu.Step.DOWNLOAD, ChoiceMenu.nextStep(selected, xaero,
+                    after::contains, id -> !after.contains(id)));
+        }
+    }
+
+    @Test public void updatingAnotherModDoesNotBackUpTheFirstMap() throws Exception {
+        var root = temporary.newFolder().toPath();
+        var mods = Files.createDirectory(root.resolve("mods"));
+        var staging = Files.createDirectory(root.resolve("staging"));
+        jar(mods.resolve("first.jar"), "journeymap");
+        jar(mods.resolve("integration.jar"), "jmi");
+        jar(mods.resolve("kit-old.jar"), "minezone_ui_kit");
+        var needed = new ArrayList<Pack.Entry>();
+        for (String id : List.of("minezone_ui_kit", "xaerominimap", "xaeroworldmap")) {
+            var source = jar(staging.resolve(id + "-new.jar"), id);
+            needed.add(new Pack.Entry(source.getFileName().toString(), Files.size(source), Pack.hash(source)));
+        }
+        assertTrue(ModInventory.backups(mods, needed, needed, null).isEmpty());
+        var found = ModInventory.backups(mods, needed, needed, staging);
+        assertEquals(List.of("kit-old.jar"), found.stream().map(Pack.Backup::name).toList());
+    }
+
+    private static List<Pack.Entry> downloads(Path mods, ModChoices choice) throws Exception {
+        return UpdatePeer.missing(mods, Pack.encode(choice.managed(List.of())));
     }
 
     @Test public void missingOrPartialBundlesKeepTheUpdaterPath() {
@@ -118,7 +257,8 @@ public class MapChoicePreferencesTest {
         for (String missing : ModChoices.MAP_IDS) {
             var desired = missing.equals("journeymap") ? journey : xaero;
             assertTrue(ChoiceMenu.needsRestart(choice, desired, id -> !missing.equals(id)));
-            assertEquals(MapPresentation.UNMANAGED, MapPresentation.of(choice, id -> !missing.equals(id)));
+            var incomplete = new ModChoices(catalog, desired, false);
+            assertEquals(MapPresentation.UNMANAGED, MapPresentation.of(incomplete, id -> !missing.equals(id)));
             var partial = new OptionalMods(catalog.items().stream().filter(item -> !missing.equals(item.id())).toList());
             assertFalse(MapChoicePreferences.bothAvailable(partial, id -> true));
         }
@@ -153,6 +293,6 @@ public class MapChoicePreferencesTest {
         assertEquals(b, session.read(second, catalog, id -> true).choices());
         assertTrue(session.read(first, catalog, id -> true).removals().isEmpty());
         assertTrue(session.read(second, catalog, id -> true).removals().isEmpty());
-        assertEquals(xaero, session.read(first, catalog, journey::contains).removals());
+        assertTrue(session.read(first, catalog, journey::contains).removals().isEmpty());
     }
 }

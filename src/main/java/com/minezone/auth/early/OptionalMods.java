@@ -18,6 +18,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -35,9 +36,15 @@ public record OptionalMods(List<Item> items) {
     private static final int FORMAT = 1;
     private static final String DESCRIPTOR = "META-INF/neoforge.mods.toml";
     private static final System.Logger LOGGER = System.getLogger(OptionalMods.class.getName());
-    private static final Set<String> DEFAULT_OPTIONAL = Set.of("jmi", "journeymap", "xaerominimap", "xaeroworldmap");
-    private static final Set<String> ALWAYS_REQUIRED = Set.of("minezoneauth", "minezone_ui_kit",
-            "customtabcompiler", "structurizepacksync", "journeymap_waypoint_sync", "minezone_admin_panel");
+    // MineZone's client catalog. Explicit server rules and required dependency chains take priority.
+    private static final Set<String> DEFAULT_OPTIONAL = Set.of(
+            "appleskin", "atmospherics", "badoptimizations", "better_tab", "betteradvancedtooltips",
+            "chat_heads", "chunky", "cloth_config", "clumps", "controlling", "craft_config", "createbetterfps",
+            "enchdesc", "entityculling", "fallingtree", "ferritecore", "fzzy_config", "immediatelyfast", "iris",
+            "jei", "jei_mekanism_multiblocks", "jeresources", "jmi", "journeymap", "lambdynlights", "lithium",
+            "mezz_config_gui", "modernfix", "moreculling", "mousetweaks", "neoprotect", "notenoughanimations",
+            "particlerain", "searchables", "sodium", "sodium_extra", "sound_physics_remastered", "spark",
+            "subtle_effects", "tidypockets", "xaerominimap", "xaeroworldmap");
 
     public record Item(String id, String title, Pack.Entry file, List<String> requires) {
         public Item {
@@ -108,35 +115,69 @@ public record OptionalMods(List<Item> items) {
     static OptionalMods readCatalog(Path config, List<Pack.Entry> all) throws IOException {
         var info = readInfo(config.resolve("optional-mods.json"));
         var clientUpdates = config.resolve("client-updates");
-        var candidates = new ArrayList<Item>();
-        Set<String> roots = new HashSet<>();
-        Map<String, List<String>> dependencies = new HashMap<>();
+        var jars = new LinkedHashMap<String, CatalogJar>();
+        Map<String, Set<String>> providers = new HashMap<>();
+        var topLevelIds = new HashSet<String>();
         for (Pack.Entry file : all) {
-            List<Descriptor> mods = descriptors(clientUpdates.resolve(file.name()));
-            for (Descriptor mod : mods) {
-                JsonObject policy = entryInfo(info, mod.id());
-                Set<String> requires = new TreeSet<>(mod.requires());
-                requires.addAll(configuredRequires(policy));
-                requires.remove(mod.id());
-                if (dependencies.putIfAbsent(mod.id(), List.copyOf(requires)) != null)
-                    throw new IOException("Multiple update files provide mod ID " + mod.id());
-                if (mods.size() == 1 && !ALWAYS_REQUIRED.contains(mod.id()) && optional(policy, mod.id())) {
-                    candidates.add(new Item(mod.id(), title(policy, mod.id(), mod.title()), file, List.copyOf(requires)));
-                } else {
-                    roots.add(mod.id());
-                }
+            String name = file.name();
+            Path path = clientUpdates.resolve(name);
+            List<Descriptor> mods = descriptors(path);
+            for (var mod : mods)
+                if (!topLevelIds.add(mod.id())) throw new IOException("Multiple update files provide mod ID " + mod.id());
+            List<Descriptor> embedded = new ArrayList<>();
+            for (var descriptor : ModInventory.embeddedDescriptors(path)) embedded.addAll(descriptors(descriptor));
+
+            List<Descriptor> supplied = new ArrayList<>(mods);
+            supplied.addAll(embedded);
+            Set<String> provided = new HashSet<>();
+            Set<String> requires = new TreeSet<>();
+            for (var mod : supplied) {
+                provided.add(mod.id());
+                providers.computeIfAbsent(mod.id(), key -> new HashSet<>()).add(name);
+                requires.addAll(mod.requires());
+                requires.addAll(configuredRequires(entryInfo(info, mod.id())));
             }
+            requires.removeAll(provided);
+            Descriptor choice = mods.size() == 1 ? mods.getFirst() : null;
+            if (choice != null && (!optional(entryInfo(info, choice.id()), choice.id())
+                    || supplied.stream().anyMatch(mod -> ModInventory.REQUIRED_IDS.contains(mod.id()))
+                    || embedded.stream().anyMatch(mod -> {
+                        var policy = entryInfo(info, mod.id());
+                        return policy.has("optional") && !optional(policy, mod.id());
+                    }))) choice = null;
+            jars.put(name, new CatalogJar(file, choice, requires));
+        }
+
+        Set<String> roots = new HashSet<>();
+        jars.forEach((name, jar) -> {
+            if (jar.choice() == null) roots.add(name);
+        });
+        Map<String, List<String>> dependencies = new HashMap<>();
+        for (var entry : jars.entrySet()) {
+            Set<String> requires = new TreeSet<>();
+            for (String id : entry.getValue().requires()) {
+                Set<String> sources = providers.getOrDefault(id, Set.of());
+                // An already required archive supplies the ID in every choice.
+                if (sources.stream().noneMatch(roots::contains)) requires.addAll(sources);
+            }
+            dependencies.put(entry.getKey(), List.copyOf(requires));
         }
         Set<String> required = closure(roots, dependencies);
-        Set<String> optional = new HashSet<>();
-        for (Item item : candidates) {
-            if (!required.contains(item.id())) optional.add(item.id());
+        List<Item> items = new ArrayList<>();
+        for (var entry : jars.entrySet()) {
+            String name = entry.getKey();
+            if (required.contains(name)) continue;
+            CatalogJar jar = entry.getValue();
+            var choice = jar.choice();
+            var requires = dependencies.get(name).stream().filter(dep -> !required.contains(dep))
+                    .map(dep -> jars.get(dep).choice().id()).sorted().toList();
+            items.add(new Item(choice.id(), title(entryInfo(info, choice.id()), choice.id(), choice.title()),
+                    jar.file(), requires));
         }
-        return new OptionalMods(candidates.stream().filter(item -> optional.contains(item.id()))
-                .map(item -> new Item(item.id(), item.title(), item.file(),
-                        item.requires().stream().filter(optional::contains).toList()))
-                .toList());
+        return new OptionalMods(items);
     }
+
+    private record CatalogJar(Pack.Entry file, Descriptor choice, Set<String> requires) {}
 
     private static JsonObject readInfo(Path path) throws IOException {
         if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) return new JsonObject();
@@ -196,23 +237,26 @@ public record OptionalMods(List<Item> items) {
             try (var in = jar.getInputStream(entry)) {
                 byte[] data = in.readNBytes(MAX_METADATA + 1);
                 if (data.length > MAX_METADATA) throw new IOException("NeoForge metadata is too large");
-                var config = new TomlParser().parse(new String(data, StandardCharsets.UTF_8));
-                Object value = config.get("mods");
-                if (!(value instanceof List<?> mods) || mods.isEmpty()) throw new IOException("Invalid NeoForge metadata");
-                var descriptors = new ArrayList<Descriptor>();
-                for (Object element : mods) {
-                    if (!(element instanceof UnmodifiableConfig mod)) throw new IOException("Invalid NeoForge mod");
-                    String id = mod.get("modId");
-                    if (!validId(id)) throw new IOException("Invalid NeoForge mod ID");
-                    Object displayName = mod.get("displayName");
-                    String title = displayName instanceof String text ? text.strip() : id;
-                    if (title.isBlank() || title.length() > MAX_TITLE || title.chars().anyMatch(Character::isISOControl))
-                        title = id;
-                    descriptors.add(new Descriptor(id, title, mandatory(config, id)));
-                }
-                return List.copyOf(descriptors);
+                return descriptors(new TomlParser().parse(new String(data, StandardCharsets.UTF_8)));
             }
         }
+    }
+
+    private static List<Descriptor> descriptors(UnmodifiableConfig config) throws IOException {
+        Object value = config.get("mods");
+        if (!(value instanceof List<?> mods) || mods.isEmpty()) throw new IOException("Invalid NeoForge metadata");
+        var descriptors = new ArrayList<Descriptor>();
+        for (Object element : mods) {
+            if (!(element instanceof UnmodifiableConfig mod)) throw new IOException("Invalid NeoForge mod");
+            String id = mod.get("modId");
+            if (!validId(id)) throw new IOException("Invalid NeoForge mod ID");
+            Object displayName = mod.get("displayName");
+            String title = displayName instanceof String text ? text.strip() : id;
+            if (title.isBlank() || title.length() > MAX_TITLE || title.chars().anyMatch(Character::isISOControl))
+                title = id;
+            descriptors.add(new Descriptor(id, title, mandatory(config, id)));
+        }
+        return List.copyOf(descriptors);
     }
 
     private static List<String> mandatory(UnmodifiableConfig config, String id) throws IOException {
@@ -222,8 +266,7 @@ public record OptionalMods(List<Item> items) {
         var result = new TreeSet<String>();
         for (Object element : entries) {
             if (!(element instanceof UnmodifiableConfig dep)) throw new IOException("Invalid NeoForge dependency");
-            if ("SERVER".equals(dep.get("side"))) continue;
-            if ("required".equals(dep.get("type")) || Boolean.TRUE.equals(dep.get("mandatory"))) {
+            if (ModInventory.requiredOnClient(dep)) {
                 String dependency = dep.get("modId");
                 if (!validId(dependency)) throw new IOException("Invalid NeoForge dependency ID");
                 result.add(dependency);

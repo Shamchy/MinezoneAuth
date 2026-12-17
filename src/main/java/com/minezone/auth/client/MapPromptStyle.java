@@ -29,6 +29,30 @@ record MapPromptStyle(Method paint, Method palette, Method button) {
         }
     }
 
+    boolean surface(GuiGraphics g, String part, int x, int y, int w, int h) {
+        try {
+            paint.invoke(null, g, part, x, y, w, h);
+            return true;
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    // Calendar themes are automatic. Keep the standard updater when the player uses the default base.
+    boolean standardUpdateTheme() {
+        int base = color("base", 0xfb100f21);
+        if (base == 0xfb100f21) return true;
+        if (base != 0xfc0a1824 && base != 0xff131521 && base != 0xfffff6f6) return false;
+        try {
+            var kit = Class.forName("ru.minezone.uikit.MineZoneUiKit", false, MapPromptStyle.class.getClassLoader());
+            Object settings = kit.getMethod("settings").invoke(null);
+            return settings.getClass().getMethod("baseTheme").invoke(settings) instanceof Enum<?> theme
+                    && "DARK".equals(theme.name());
+        } catch (ReflectiveOperationException | LinkageError | RuntimeException unavailable) {
+            return false;
+        }
+    }
+
     int color(String key, int fallback) {
         try {
             return palette.invoke(null) instanceof Map<?, ?> colors && colors.get(key) instanceof Integer color

@@ -108,11 +108,15 @@ public record UpdatePeer(String host, int port, String pin, String token) {
     public static List<Pack.Entry> missing(Path mods, byte[] index) throws Exception {
         List<Pack.Entry> needed = new ArrayList<>();
         for (var entry : Pack.decode(index)) {
-            Path local = mods.resolve(entry.name());
-            if (!Files.isRegularFile(local,LinkOption.NOFOLLOW_LINKS) ||
-                    Files.size(local) != entry.size() || !Pack.hash(local).equals(entry.hash())) needed.add(entry);
+            if (!current(mods, entry)) needed.add(entry);
         }
         return List.copyOf(needed);
+    }
+
+    public static boolean current(Path mods, Pack.Entry entry) throws java.io.IOException {
+        Path local = mods.resolve(entry.name());
+        return Files.isRegularFile(local, LinkOption.NOFOLLOW_LINKS)
+                && Files.size(local) == entry.size() && Pack.hash(local).equals(entry.hash());
     }
 
     public void download(Pack.Entry e, Path stage, LongConsumer progress) throws Exception {

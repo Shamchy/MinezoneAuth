@@ -100,13 +100,29 @@ public class InventoryTest {
         }
     }
 
-    @Test public void rescansForLateCopiesAndKeepsUnrelatedAdditions() throws Exception {
+    @Test public void aLateDuplicateCannotExpandTheConfirmedBackupPlan() throws Exception {
+        var known = jar("known.jar","structurizepacksync");
         var stage = Installer.stage(mods,null,manifest,List.of(),n -> fail());
         var late = jar("Копия!.JAR","structurizepacksync");
         var other = jar("other.jar","anothermod");
+        assertThrows(IOException.class, () -> Installer.apply(mods,stage));
+        assertFalse(Files.exists(stage.resolve("backup")));
+        for (var path : List.of(current, known, late, other)) assertTrue(Files.isRegularFile(path));
+
+        var retry = Installer.stage(mods,null,manifest,List.of(),n -> fail());
+        assertEquals(Set.of(backupOf(known), backupOf(late)),
+                new HashSet<>(Pack.decodeBackups(Files.readAllBytes(retry.resolve("move")))));
+        Installer.apply(mods,retry);
+        assertTrue(Files.exists(retry.resolve("backup/Копия!.JAR")));
+        assertTrue(Files.exists(retry.resolve("backup/known.jar")));
+        assertTrue(Files.exists(other));
+    }
+
+    @Test public void unrelatedLateAdditionsDoNotChangeTheBackupPlan() throws Exception {
+        var stage = Installer.stage(mods,null,manifest,List.of(),n -> fail());
+        var other = jar("other.jar","anothermod");
         Installer.apply(mods,stage);
-        assertFalse(Files.exists(late));
-        assertTrue(Files.exists(stage.resolve("backup/Копия!.JAR")));
+        assertFalse(Files.exists(stage.resolve("backup")));
         assertTrue(Files.exists(other));
     }
 

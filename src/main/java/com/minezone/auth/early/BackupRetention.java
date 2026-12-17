@@ -335,7 +335,8 @@ public final class BackupRetention {
         var folders = Set.of("com", "com/minezone", "com/minezone/auth", "com/minezone/auth/early");
         var classes = Set.of("Installer.class", "BackupRetention.class", "DownloadJournal.class", "Pack.class", "Pack$Entry.class",
                 "Pack$Backup.class", "UpdatePeer.class", "UpdatePeer$IncompleteResponseException.class",
-                "ModInventory.class", "ModInventory$Metadata.class", "ModInventory$RequiredMapException.class");
+                "ModInventory.class", "ModInventory$Metadata.class", "ModInventory$RequiredMapException.class",
+                "ModInventory$RequiredOptionalModException.class");
         List<Path> contents;
         try (var files = Files.walk(dir, 6)) {
             contents = files.skip(1).limit(64).toList();

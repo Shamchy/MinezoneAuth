@@ -72,7 +72,14 @@ final class MapChoiceViews {
     }
 
     static Screen restartPrompt(boolean missing, Consumer<RestartAction> decision) {
-        var prompt = restartPromptContent(missing);
+        return restartPrompt(missing, false, decision);
+    }
+
+    static Screen restartPrompt(boolean missing, boolean extras, Consumer<RestartAction> decision) {
+        var content = restartPromptContent(missing);
+        var prompt = extras ? new Prompt(Component.translatable("minezoneauth.optional_mods.title"),
+                Component.empty(), Component.translatable("minezoneauth.selection.restart"),
+                content.detail(), content.note(), content.actions()) : content;
         IntConsumer choose = index -> decision.accept(RestartAction.values()[index]);
         if (restartFactory != null) {
             try {
@@ -90,15 +97,19 @@ final class MapChoiceViews {
                 List.class, IntConsumer.class);
     }
 
-    static Prompt savingPrompt() {
-        return new Prompt(Component.translatable("minezoneauth.menu.maps"), Component.empty(),
+    static Prompt savingPrompt() { return savingPrompt(false); }
+
+    static Prompt savingPrompt(boolean extras) {
+        return new Prompt(Component.translatable(extras ? "minezoneauth.optional_mods.title" : "minezoneauth.menu.maps"), Component.empty(),
                 Component.translatable("minezoneauth.choices.saving"), Component.empty(), Component.empty(), List.of());
     }
 
-    static Prompt saveFailedPrompt() {
-        return new Prompt(Component.translatable("minezoneauth.menu.maps"), Component.empty(),
-                Component.translatable("minezoneauth.choices.failed"),
-                Component.translatable("minezoneauth.choices.retry"), Component.empty(),
+    static Prompt saveFailedPrompt() { return saveFailedPrompt(false); }
+
+    static Prompt saveFailedPrompt(boolean extras) {
+        return new Prompt(Component.translatable(extras ? "minezoneauth.optional_mods.title" : "minezoneauth.menu.maps"), Component.empty(),
+                Component.translatable(extras ? "minezoneauth.selection.failed" : "minezoneauth.choices.failed"),
+                Component.translatable(extras ? "minezoneauth.selection.retry" : "minezoneauth.choices.retry"), Component.empty(),
                 List.of(Component.translatable("minezoneauth.choices.back_to_maps"), CommonComponents.GUI_CANCEL));
     }
 

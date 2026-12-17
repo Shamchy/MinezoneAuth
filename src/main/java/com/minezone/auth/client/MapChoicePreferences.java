@@ -17,19 +17,29 @@ final class MapChoicePreferences {
     synchronized Plan read(Path file, OptionalMods catalog, Predicate<String> installed) throws IOException {
         var deferred = pending.get(file);
         if (deferred == null) {
-            var choices = ModChoices.readMaps(file, catalog, installed);
-            // The selection controls which map is visible. Keep the other installed
-            // bundle (and JMI) available for switching, including after relogging.
-            return new Plan(choices, instant(choices, choices.maps(), installed)
-                    ? Set.of() : choices.deselectedMaps());
+            var choices = ModChoices.read(file, catalog, installed);
+            // With the full catalog a map choice changes the display, even when the
+            // chosen files are about to be downloaded. Only "No map" opts out.
+            boolean keepMaps = !choices.maps().isEmpty() && fullCatalog(catalog);
+            var review = choices.review(file, installed);
+            return new Plan(choices, keepMaps ? Set.of() : choices.deselectedMaps(),
+                    review.offered(), review.disabled());
         }
         var previous = deferred.previous();
         if (!previous.catalog().equals(catalog)) {
-            // A changed catalog needs an explicit choice before it can remove any files.
-            var available = catalog.resolve(ModChoices.MAP_IDS);
-            var maps = previous.maps().stream().filter(available::contains)
-                    .collect(java.util.stream.Collectors.toUnmodifiableSet());
-            return new Plan(new ModChoices(catalog, maps, true, false), Set.of());
+            // Rebind a pending choice to new file names/hashes. Releases alone do not
+            // change consent. No removals are allowed while the decision is deferred.
+            var current = ModChoices.read(file, catalog, installed);
+            var review = current.review(file, installed);
+            if (current.mapPrompt()) return new Plan(current, Set.of(), review.offered(), Set.of());
+            if (!review.offered().isEmpty()) {
+                var active = new ModChoices(catalog, previous.selected(), false, true);
+                return new Plan(active, Set.of(), review.offered(), Set.of());
+            }
+            var offered = catalog.resolve(ModChoices.MAP_IDS);
+            if (!offered.containsAll(previous.maps())) return new Plan(current, Set.of());
+            previous = new ModChoices(catalog, previous.selected(), previous.mapPrompt(), false);
+            pending.put(file, new Deferred(previous, current));
         }
 
         if (!previous.prompt() && instant(previous, previous.maps(), installed))
@@ -41,27 +51,32 @@ final class MapChoicePreferences {
         if (!ModChoices.validMaps(catalog, loaded)
                 || installed.test("jmi") && catalog.resolve(ModChoices.MAP_IDS).contains("journeymap")
                         && !loaded.contains("journeymap")) {
-            return new Plan(new ModChoices(catalog, previous.maps(), true, false), Set.of());
+            return new Plan(new ModChoices(catalog, previous.selected(), true, false), Set.of());
         }
         try {
-            var bundle = previous.mapBundle(loaded);
+            var bundle = previous.combine(loaded, previous.extraIds()).selected();
             if (bundle.stream().allMatch(installed))
                 return new Plan(new ModChoices(catalog, bundle, false), Set.of());
         } catch (IllegalArgumentException incompatible) {
             // An incomplete bundle has to be resolved through the map picker.
         }
-        return new Plan(new ModChoices(catalog, previous.maps(), true, false), Set.of());
+        return new Plan(new ModChoices(catalog, previous.selected(), true, false), Set.of());
+    }
+
+    static boolean fullCatalog(OptionalMods catalog) {
+        return catalog.resolve(ModChoices.MAP_IDS).containsAll(ModChoices.MAP_IDS);
     }
 
     static boolean bothAvailable(OptionalMods catalog, Predicate<String> installed) {
-        return catalog.resolve(ModChoices.MAP_IDS).containsAll(ModChoices.MAP_IDS)
-                && ModChoices.MAP_IDS.stream().allMatch(installed);
+        return fullCatalog(catalog) && ModChoices.MAP_IDS.stream().allMatch(installed);
     }
 
     static boolean instant(ModChoices choices, Set<String> maps, Predicate<String> installed) {
         return !maps.isEmpty() && ModChoices.MAP_IDS.containsAll(maps)
                 && ModChoices.validMaps(choices.catalog(), maps)
-                && bothAvailable(choices.catalog(), installed);
+                && fullCatalog(choices.catalog()) && maps.stream().allMatch(installed)
+                // A partial inactive Xaero install must stay hidden until completed.
+                && ModChoices.MAP_IDS.stream().anyMatch(id -> !maps.contains(id) && installed.test(id));
     }
 
     synchronized ModChoices display(Path file, ModChoices current) {
@@ -71,7 +86,34 @@ final class MapChoicePreferences {
     }
 
     synchronized void save(Path file, ModChoices current, ModChoices selection, boolean defer) throws IOException {
-        selection.saveMaps(file);
+        save(file, current, selection, defer, id -> true);
+    }
+
+    synchronized void save(Path file, ModChoices current, ModChoices selection, boolean defer,
+                           Predicate<String> installed) throws IOException {
+        var disabled = new java.util.HashSet<>(current.extraIds());
+        disabled.removeIf(id -> !installed.test(id) || !selection.canToggleExtra(id));
+        disabled.addAll(current.review(file, installed).disabled());
+        disabled.removeAll(selection.selected());
+        var scheduled = pending.get(file);
+        if (scheduled != null && current.extrasPrompt() && !current.mapPrompt()) {
+            // A new offer during a deferral may not bring unrelated changes forward.
+            var future = new java.util.HashSet<>(scheduled.saved().extraIds());
+            for (var item : current.extras()) {
+                String id = item.id();
+                if (current.selected().contains(id) == selection.selected().contains(id)) continue;
+                if (selection.selected().contains(id)) future.add(id);
+                else future.remove(id);
+            }
+            var maps = current.maps().equals(selection.maps()) ? scheduled.saved().maps() : selection.maps();
+            var saved = current.combine(maps, future);
+            var pendingBackups = scheduled.saved().review(file, installed).disabled();
+            disabled.addAll(pendingBackups);
+            saved.save(file, disabled);
+            pending.put(file, new Deferred(defer ? scheduled.previous() : selection, saved));
+            return;
+        }
+        selection.save(file, disabled);
         if (defer) {
             var original = pending.get(file);
             pending.put(file, new Deferred(original == null ? current : original.previous(), selection));
@@ -80,7 +122,9 @@ final class MapChoicePreferences {
         }
     }
 
-    record Plan(ModChoices choices, Set<String> removals) {}
+    record Plan(ModChoices choices, Set<String> removals, Set<String> newIds, Set<String> disabled) {
+        Plan(ModChoices choices, Set<String> removals) { this(choices, removals, Set.of(), Set.of()); }
+    }
 
     private record Deferred(ModChoices previous, ModChoices saved) {}
 }
